@@ -188,6 +188,9 @@ fn cmd_worker(args: &[String]) {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut tools = ToolSuite::new(".", BTreeMap::new());
+    let _ = tools.py.ensure_started();
+
     for line_res in stdin.lock().lines() {
         let line = match line_res {
             Ok(l) => l,
@@ -207,7 +210,7 @@ fn cmd_worker(args: &[String]) {
             }
         }
         let prompt = parts[2];
-        let mut tools = ToolSuite::new(ws, init_mem);
+        tools.reset_env(ws, init_mem);
         let res = rt.run(prompt, &mut tools, None::<fn(&str, &str)>);
 
         let called: Vec<String> = res.steps.iter().filter_map(|s| s.tool_name.clone()).collect();

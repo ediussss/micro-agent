@@ -1,10 +1,13 @@
-//! MicroAgentLM in pure Rust: Recurrent Depth + Value Residuals + Pointer-Copy Head + RoPE + QK-Norm + SwiGLU + GQA + Zero-Alloc Arena.
+//! MicroAgentLM in pure Rust: W8A8/W4A8 AVX2 + Head-Major Contiguous KV-Cache + Recurrent Depth + Value Residuals + Pointer-Copy Head.
 
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use crate::simd::{dot_f32, f16_to_f32, matvec_i8, rmsnorm, rmsnorm_inplace, QMat, QMatI8, QMatQ4, Q4_BLOCK};
+use crate::simd::{
+    attn_weighted_sum, dot_f32, f16_to_f32, matvec_w8a8, rmsnorm, rmsnorm_inplace, QMat, QMatI8,
+    QMatQ4, QuantAct, Q4_BLOCK,
+};
 use crate::tokenizer::ByteBPETokenizer;
 
 #[derive(Clone, Debug)]
@@ -68,22 +71,23 @@ pub struct MicroAgentModel {
     pub cfg: ModelConfig,
     pub tok_emb: QMat,
     pub blocks: Vec<BlockWeights>,
-    pub loop_step_emb: Vec<f32>, // [n_loops * d_model]
-    pub val_alphas: Vec<f32>,    // precomputed sigmoid(val_lambdas) [n_effective_layers]
+    pub loop_step_emb: Vec<f32>,
+    pub val_alphas: Vec<f32>,
     pub norm_f: Vec<f32>,
     pub pointer_copy: Option<PointerCopyWeights>,
-    pub rope_cos: Vec<f32>, // [max_seq_len * (head_dim / 2)]
+    pub rope_cos: Vec<f32>,
     pub rope_sin: Vec<f32>,
 }
 
-/// Pre-allocated per-session KV-cache + Pointer-Copy key/ID cache (zero heap allocations during decode).
+/// Head-major contiguous per-execution-step KV-cache + Pointer-Copy cache (zero stride jumps in attention!).
 #[derive(Clone)]
 pub struct KVCache {
     pub seq_len: usize,
     pub max_seq_len: usize,
-    pub kv_dim: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
     pub copy_dim: usize,
-    /// Layout: [exec_step][pos * kv_dim .. (pos + 1) * kv_dim]
+    /// Layout: [exec_step][kv_h * max_seq_len * head_dim + pos * head_dim ..]
     pub k: Vec<Vec<f32>>,
     pub v: Vec<Vec<f32>>,
     pub copy_k: Vec<f32>,
@@ -93,13 +97,13 @@ pub struct KVCache {
 impl KVCache {
     pub fn new(cfg: &ModelConfig) -> Self {
         let n_eff = cfg.n_effective_layers();
-        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let cap = cfg.max_seq_len * kv_dim;
+        let cap = cfg.n_kv_heads * cfg.max_seq_len * cfg.head_dim;
         let copy_dim = if cfg.use_pointer_copy { cfg.copy_dim } else { 0 };
         Self {
             seq_len: 0,
             max_seq_len: cfg.max_seq_len,
-            kv_dim,
+            n_kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
             copy_dim,
             k: (0..n_eff).map(|_| vec![0.0f32; cap]).collect(),
             v: (0..n_eff).map(|_| vec![0.0f32; cap]).collect(),
@@ -110,11 +114,15 @@ impl KVCache {
 
     pub fn copy_from(&mut self, src: &KVCache) {
         self.seq_len = src.seq_len;
-        let n = src.seq_len * self.kv_dim;
-        if n > 0 {
+        if src.seq_len > 0 {
+            let head_stride = self.max_seq_len * self.head_dim;
+            let active_len = src.seq_len * self.head_dim;
             for i in 0..self.k.len() {
-                self.k[i][..n].copy_from_slice(&src.k[i][..n]);
-                self.v[i][..n].copy_from_slice(&src.v[i][..n]);
+                for h in 0..self.n_kv_heads {
+                    let base = h * head_stride;
+                    self.k[i][base..base + active_len].copy_from_slice(&src.k[i][base..base + active_len]);
+                    self.v[i][base..base + active_len].copy_from_slice(&src.v[i][base..base + active_len]);
+                }
             }
             if self.copy_dim > 0 {
                 let cn = src.seq_len * self.copy_dim;
@@ -125,7 +133,7 @@ impl KVCache {
     }
 }
 
-/// Reusable zero-allocation scratchpad arena for single-token forward passes.
+/// Reusable zero-allocation scratchpad arena (including L1-resident INT8 activation buffer!).
 pub struct Scratch {
     pub x: Vec<f32>,
     pub xb: Vec<f32>,
@@ -142,11 +150,13 @@ pub struct Scratch {
     pub copy_q: Vec<f32>,
     pub copy_k: Vec<f32>,
     pub copy_scores: Vec<f32>,
+    pub qact: QuantAct,
 }
 
 impl Scratch {
     pub fn new(cfg: &ModelConfig) -> Self {
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let max_act = cfg.d_model.max(cfg.d_ff);
         Self {
             x: vec![0.0; cfg.d_model],
             xb: vec![0.0; cfg.d_model],
@@ -163,6 +173,7 @@ impl Scratch {
             copy_q: vec![0.0; cfg.copy_dim],
             copy_k: vec![0.0; cfg.copy_dim],
             copy_scores: vec![0.0; cfg.max_seq_len],
+            qact: QuantAct::with_capacity(max_act),
         }
     }
 }
@@ -293,7 +304,6 @@ impl MicroAgentModel {
             norm_eps,
         };
 
-        // Tokenizer
         let n_special = read_u32(&mut r)? as usize;
         let mut special_tokens = Vec::with_capacity(n_special);
         for _ in 0..n_special {
@@ -311,10 +321,8 @@ impl MicroAgentModel {
         }
         let tokenizer = ByteBPETokenizer::new(special_tokens, merges);
 
-        // Tied embeddings
         let tok_emb = read_qmat(&mut r, quant_mode)?;
 
-        // Unique Transformer blocks
         let n_unique = cfg.n_unique_layers();
         let mut blocks = Vec::with_capacity(n_unique);
         for _ in 0..n_unique {
@@ -381,7 +389,6 @@ impl MicroAgentModel {
             None
         };
 
-        // Precompute RoPE cos/sin table
         let half = cfg.head_dim / 2;
         let mut rope_cos = vec![0.0f32; cfg.max_seq_len * half];
         let mut rope_sin = vec![0.0f32; cfg.max_seq_len * half];
@@ -447,12 +454,14 @@ impl MicroAgentModel {
         let n_rep = nh / nkv;
         let kv_dim = nkv * hd;
         let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let head_stride = self.cfg.max_seq_len * hd;
 
-        // 1. Pre-Norm + QKV projections
+        // 1. Pre-Norm + Quantize activation ONCE for all 3 Q, K, V projections!
         rmsnorm(&mut sc.xb, &sc.x, &blk.norm1, self.cfg.norm_eps);
-        blk.wq.matvec(&mut sc.q, &sc.xb);
-        blk.wk.matvec(&mut sc.k, &sc.xb);
-        blk.wv.matvec(&mut sc.v, &sc.xb);
+        sc.qact.quantize_from(&sc.xb);
+        blk.wq.matvec_quant(&mut sc.q, &sc.qact);
+        blk.wk.matvec_quant(&mut sc.k, &sc.qact);
+        blk.wv.matvec_quant(&mut sc.v, &sc.qact);
 
         // 2. QK-Norm
         if self.cfg.use_qk_norm {
@@ -479,12 +488,15 @@ impl MicroAgentModel {
             }
         }
 
-        // 5. Write K, V to cache[exec_step] at position `pos`
-        let off = pos * kv_dim;
-        cache.k[exec_step][off..off + kv_dim].copy_from_slice(&sc.k);
-        cache.v[exec_step][off..off + kv_dim].copy_from_slice(&sc.v);
+        // 5. Write K, V into HEAD-MAJOR contiguous cache[exec_step][kv_h][pos]
+        for kv_h in 0..nkv {
+            let dst_off = kv_h * head_stride + pos * hd;
+            let src_off = kv_h * hd;
+            cache.k[exec_step][dst_off..dst_off + hd].copy_from_slice(&sc.k[src_off..src_off + hd]);
+            cache.v[exec_step][dst_off..dst_off + hd].copy_from_slice(&sc.v[src_off..src_off + hd]);
+        }
 
-        // 6. GQA Multi-Head Causal Attention over 0..=pos
+        // 6. Contiguous Head-Major GQA Attention with AVX2 register-pinned V accumulation
         let k_all = &cache.k[exec_step];
         let v_all = &cache.v[exec_step];
         let seq_end = pos + 1;
@@ -492,12 +504,13 @@ impl MicroAgentModel {
         for h in 0..nh {
             let kv_h = h / n_rep;
             let q_head = &sc.q[h * hd..(h + 1) * hd];
-            let kv_head_off = kv_h * hd;
+            let h_base = kv_h * head_stride;
+            let k_head_slice = &k_all[h_base..h_base + seq_end * hd];
+            let v_head_slice = &v_all[h_base..h_base + seq_end * hd];
 
             let mut max_s = f32::NEG_INFINITY;
             for t in 0..seq_end {
-                let k_off = t * kv_dim + kv_head_off;
-                let s = dot_f32(q_head, &k_all[k_off..k_off + hd]) * inv_sqrt_hd;
+                let s = dot_f32(q_head, &k_head_slice[t * hd..(t + 1) * hd]) * inv_sqrt_hd;
                 sc.att[t] = s;
                 if s > max_s {
                     max_s = s;
@@ -511,43 +524,36 @@ impl MicroAgentModel {
                 sum_exp += e;
             }
             let inv_sum = 1.0 / sum_exp;
-
-            let out_head = &mut sc.xb[h * hd..(h + 1) * hd];
-            for j in 0..hd {
-                out_head[j] = 0.0;
-            }
             for t in 0..seq_end {
-                let w = sc.att[t] * inv_sum;
-                let v_off = t * kv_dim + kv_head_off;
-                let v_head = &v_all[v_off..v_off + hd];
-                for j in 0..hd {
-                    out_head[j] += w * v_head[j];
-                }
+                sc.att[t] *= inv_sum;
             }
+
+            attn_weighted_sum(&mut sc.xb[h * hd..(h + 1) * hd], &sc.att, v_head_slice, seq_end, hd);
         }
 
-        // 7. Output projection + residual
-        blk.wo.matvec(&mut sc.xb2, &sc.xb);
+        // 7. Output projection + residual (per-head Q8_0 quantization: 4 heads x 32 dims!)
+        sc.qact.quantize_q8_0_from(&sc.xb);
+        blk.wo.matvec_quant(&mut sc.xb2, &sc.qact);
         for i in 0..d {
             sc.x[i] += sc.xb2[i];
         }
 
-        // 8. Pre-Norm + SwiGLU FFN + residual
+        // 8. Pre-Norm + SwiGLU FFN (quantize norm2(x) ONCE for both gate & up!)
         rmsnorm(&mut sc.xb, &sc.x, &blk.norm2, self.cfg.norm_eps);
-        blk.w_gate.matvec(&mut sc.gate, &sc.xb);
-        blk.w_up.matvec(&mut sc.up, &sc.xb);
+        sc.qact.quantize_from(&sc.xb);
+        blk.w_gate.matvec_quant(&mut sc.gate, &sc.qact);
+        blk.w_up.matvec_quant(&mut sc.up, &sc.qact);
         for i in 0..self.cfg.d_ff {
             let g = sc.gate[i];
             sc.gate[i] = (g / (1.0 + (-g).exp())) * sc.up[i];
         }
-        blk.w_down.matvec(&mut sc.xb2, &sc.gate);
+        sc.qact.quantize_q8_0_from(&sc.gate);
+        blk.w_down.matvec_quant(&mut sc.xb2, &sc.qact);
         for i in 0..d {
             sc.x[i] += sc.xb2[i];
         }
     }
 
-    /// Forward a single token at `cache.seq_len`, updating KV-cache and optionally computing final logits.
-    /// Set `compute_logits = false` during prompt/observation prefill for non-final tokens to skip lm_head!
     pub fn forward_token(
         &self,
         token_id: usize,
@@ -558,20 +564,16 @@ impl MicroAgentModel {
         let pos = cache.seq_len;
         assert!(pos < self.cfg.max_seq_len, "KVCache overflow");
 
-        // 1. Token embedding lookup
         self.tok_emb.dequant_row(token_id, &mut sc.x);
 
         let mut exec_step = 0usize;
         let pre_end = self.cfg.prelude_layers;
         let rec_end = pre_end + self.cfg.recurrent_layers;
 
-        // 2. Prelude layers
         for b in 0..pre_end {
             self.run_block(&self.blocks[b], exec_step, pos, cache, sc);
             exec_step += 1;
         }
-
-        // 3. Recurrent reasoning core looped n_loops times
         for loop_idx in 0..self.cfg.n_loops {
             let emb_off = loop_idx * self.cfg.d_model;
             for i in 0..self.cfg.d_model {
@@ -582,39 +584,36 @@ impl MicroAgentModel {
                 exec_step += 1;
             }
         }
-
-        // 4. Coda layers
         for b in rec_end..self.blocks.len() {
             self.run_block(&self.blocks[b], exec_step, pos, cache, sc);
             exec_step += 1;
         }
 
-        // 5. Final RMSNorm
+        // Final RMSNorm + Quantize h_final ONCE for PointerCopy (k, q) AND Tied LM Head!
         rmsnorm(&mut sc.h_final, &sc.x, &self.norm_f, self.cfg.norm_eps);
+        sc.qact.quantize_from(&sc.h_final);
 
-        // 6. Always update PointerCopy key/token cache at `pos`!
         if let Some(ref pc) = self.pointer_copy {
             let cd = self.cfg.copy_dim;
-            matvec_i8(&mut sc.copy_k, &sc.h_final, &pc.k_proj);
+            matvec_w8a8(&mut sc.copy_k, &sc.qact, &pc.k_proj);
             rmsnorm_inplace(&mut sc.copy_k, &pc.k_norm, self.cfg.norm_eps);
             cache.copy_k[pos * cd..(pos + 1) * cd].copy_from_slice(&sc.copy_k);
             cache.token_ids[pos] = token_id;
         }
 
         cache.seq_len = pos + 1;
-
         if !compute_logits {
             return;
         }
 
-        // 7. Tied LM head projection
-        self.tok_emb.matvec(&mut sc.logits, &sc.h_final);
+        // Tied LM Head (reuses already-quantized h_final!)
+        self.tok_emb.matvec_quant(&mut sc.logits, &sc.qact);
 
-        // 8. Differentiable Pointer-Copy Head blending into final log-probabilities
+        // Pointer-Copy Head blending into final log-probabilities
         if let Some(ref pc) = self.pointer_copy {
             let cd = self.cfg.copy_dim;
             let seq_len = cache.seq_len;
-            matvec_i8(&mut sc.copy_q, &sc.h_final, &pc.q_proj);
+            matvec_w8a8(&mut sc.copy_q, &sc.qact, &pc.q_proj);
             rmsnorm_inplace(&mut sc.copy_q, &pc.q_norm, self.cfg.norm_eps);
 
             let mut max_cs = f32::NEG_INFINITY;
@@ -632,7 +631,6 @@ impl MicroAgentModel {
                 }
             }
 
-            // Softmax over vocab logits -> P_vocab
             let mut max_v = f32::NEG_INFINITY;
             for &v in sc.logits.iter() {
                 if v > max_v {
@@ -654,7 +652,6 @@ impl MicroAgentModel {
                 return;
             }
 
-            // Learned copy gate g_t = sigmoid(w_gate . h + b)
             let gate_logit = dot_f32(&pc.gate_w, &sc.h_final) + pc.gate_b;
             let gate = 1.0 / (1.0 + (-gate_logit).exp());
             let one_m_g = 1.0 - gate;
@@ -663,7 +660,6 @@ impl MicroAgentModel {
                 *v = one_m_g * (*v * inv_v);
             }
 
-            // Softmax copy_scores and scatter-add gate * alpha_j onto sc.logits[token_ids[j]]
             let mut sum_c = 0.0f32;
             for j in 0..seq_len {
                 if sc.copy_scores[j].is_finite() {

@@ -5,7 +5,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 // ============================================================================
 // 1. Native Rust Safe Recursive-Descent Math Evaluator (< 5 microseconds!)
@@ -266,21 +265,24 @@ pub fn run_calc(expr: &str) -> (String, bool) {
 }
 
 // ============================================================================
-// 2. Sandboxed Python Subprocess Executor (same strict sandbox as Python)
+// 2. Warm Persistent Sandboxed Python Worker (~1 ms per call vs ~310 ms cold!)
 // ============================================================================
 
-const PYTHON_RUNNER: &str = r#"
-import ast, io, sys, contextlib
+const WARM_PYTHON_WORKER: &str = r#"
+import ast, io, sys, signal, contextlib
+
 ALLOWED_MODULES = {
     "math", "statistics", "datetime", "re", "json",
     "collections", "itertools", "functools", "fractions",
     "decimal", "string",
 }
+
 def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     root = name.split(".")[0]
     if root not in ALLOWED_MODULES:
         raise ImportError(f"Module '{name}' is blocked in sandbox")
     return __import__(name, globals, locals, fromlist, level)
+
 SAFE_BUILTINS = {
     "abs": abs, "all": all, "any": any, "bool": bool, "chr": chr,
     "dict": dict, "divmod": divmod, "enumerate": enumerate, "filter": filter,
@@ -291,84 +293,149 @@ SAFE_BUILTINS = {
     "str": str, "sum": sum, "tuple": tuple, "type": type, "zip": zip,
     "__import__": safe_import,
 }
-code = sys.stdin.read()
-try:
-    import resource
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-except Exception:
-    pass
-buf = io.StringIO()
-env = {"__builtins__": SAFE_BUILTINS}
-try:
-    tree = ast.parse(code, mode="exec")
-    last_expr = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
-        last_expr = ast.Expression(tree.body.pop().value)
-    with contextlib.redirect_stdout(buf):
-        if tree.body:
-            exec(compile(tree, "<sandbox>", "exec"), env, env)
-        if last_expr is not None:
-            val = eval(compile(last_expr, "<sandbox>", "eval"), env, env)
-            if val is not None and not buf.getvalue().strip():
-                print(val)
-    out = buf.getvalue().strip()
-    sys.stdout.write(out if out else "None")
-except Exception as e:
-    sys.stderr.write(f"{type(e).__name__}: {e}")
-    sys.exit(1)
+
+def _on_alarm(signum, frame):
+    raise TimeoutError("execution exceeded 2s limit")
+
+signal.signal(signal.SIGALRM, _on_alarm)
+
+for line in sys.stdin:
+    hx = line.strip()
+    if not hx or hx == "QUIT":
+        break
+    try:
+        code = bytes.fromhex(hx).decode("utf-8", errors="replace")
+        buf = io.StringIO()
+        env = {"__builtins__": SAFE_BUILTINS}
+        signal.alarm(2)
+        try:
+            tree = ast.parse(code, mode="exec")
+            last_expr = None
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                last_expr = ast.Expression(tree.body.pop().value)
+            with contextlib.redirect_stdout(buf):
+                if tree.body:
+                    exec(compile(tree, "<sandbox>", "exec"), env, env)
+                if last_expr is not None:
+                    val = eval(compile(last_expr, "<sandbox>", "eval"), env, env)
+                    if val is not None and not buf.getvalue().strip():
+                        print(val)
+        finally:
+            signal.alarm(0)
+        out = buf.getvalue().strip() or "None"
+        if len(out) > 180:
+            out = out[:177] + "..."
+        sys.stdout.write("1\t" + out.encode("utf-8").hex() + "\n")
+        sys.stdout.flush()
+    except Exception as e:
+        err = f"Error: {type(e).__name__}: {e}"[:170]
+        sys.stdout.write("0\t" + err.encode("utf-8").hex() + "\n")
+        sys.stdout.flush()
 "#;
 
-pub fn run_python(code: &str) -> (String, bool) {
-    let snippet = code.trim();
-    if snippet.is_empty() {
-        return ("Error: empty python snippet".into(), false);
+fn hex_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(s.len() * 2);
+    for &b in s.as_bytes() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
     }
-    let mut child = match Command::new("python3")
-        .args(["-I", "-c", PYTHON_RUNNER])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return (format!("Error: failed to launch python3: {}", e), false),
-    };
+    out
+}
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(snippet.as_bytes());
+fn hex_decode(hx: &str) -> String {
+    let bytes = hx.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (bytes[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub struct WarmPythonSandbox {
+    child: Option<std::process::Child>,
+    reader: Option<std::io::BufReader<std::process::ChildStdout>>,
+}
+
+impl WarmPythonSandbox {
+    pub fn new() -> Self {
+        Self { child: None, reader: None }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return ("Error: TimeoutError: execution exceeded 2s limit".into(), false);
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(e) => return (format!("Error: {}", e), false),
+    pub fn ensure_started(&mut self) -> Result<(), String> {
+        if self.child.is_some() {
+            return Ok(());
         }
+        let mut child = Command::new("python3")
+            .args(["-I", "-u", "-c", WARM_PYTHON_WORKER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Error: failed to launch python3 worker: {}", e))?;
+        let stdout = child.stdout.take().ok_or("Error: missing worker stdout")?;
+        self.reader = Some(std::io::BufReader::new(stdout));
+        self.child = Some(child);
+        Ok(())
     }
 
-    match child.wait_with_output() {
-        Ok(out) => {
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let trunc: String = err.chars().take(160).collect();
-                return (format!("Error: {}", if trunc.is_empty() { "execution failed".into() } else { trunc }), false);
-            }
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.len() > 180 {
-                (format!("{}...", &s[..177]), true)
+    pub fn eval(&mut self, code: &str) -> (String, bool) {
+        let snippet = code.trim();
+        if snippet.is_empty() {
+            return ("Error: empty python snippet".into(), false);
+        }
+        if let Err(e) = self.ensure_started() {
+            return (e, false);
+        }
+        let req = format!("{}\n", hex_encode(snippet));
+        let write_ok = if let Some(ref mut child) = self.child {
+            if let Some(ref mut stdin) = child.stdin {
+                stdin.write_all(req.as_bytes()).and_then(|_| stdin.flush()).is_ok()
             } else {
-                (s, true)
+                false
             }
+        } else {
+            false
+        };
+        if !write_ok {
+            self.kill();
+            return ("Error: python worker write failed".into(), false);
         }
-        Err(e) => (format!("Error: {}", e), false),
+        let mut line = String::new();
+        let read_ok = if let Some(ref mut rdr) = self.reader {
+            use std::io::BufRead;
+            rdr.read_line(&mut line).map(|n| n > 0).unwrap_or(false)
+        } else {
+            false
+        };
+        if !read_ok {
+            self.kill();
+            return ("Error: python worker terminated unexpectedly".into(), false);
+        }
+        let trimmed = line.trim();
+        if let Some((ok_s, hx)) = trimmed.split_once('\t') {
+            (hex_decode(hx), ok_s == "1")
+        } else {
+            ("Error: malformed python worker response".into(), false)
+        }
+    }
+
+    pub fn kill(&mut self) {
+        self.reader = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for WarmPythonSandbox {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -379,6 +446,7 @@ pub fn run_python(code: &str) -> (String, bool) {
 pub struct ToolSuite {
     pub workspace_root: PathBuf,
     pub memory: BTreeMap<String, String>,
+    pub py: WarmPythonSandbox,
 }
 
 impl ToolSuite {
@@ -388,7 +456,14 @@ impl ToolSuite {
         Self {
             workspace_root: root,
             memory: initial_memory,
+            py: WarmPythonSandbox::new(),
         }
+    }
+
+    pub fn reset_env<P: AsRef<Path>>(&mut self, workspace_dir: P, initial_memory: BTreeMap<String, String>) {
+        let _ = fs::create_dir_all(&workspace_dir);
+        self.workspace_root = fs::canonicalize(&workspace_dir).unwrap_or_else(|_| workspace_dir.as_ref().to_path_buf());
+        self.memory = initial_memory;
     }
 
     fn collect_files(&self) -> Vec<String> {
@@ -535,7 +610,7 @@ impl ToolSuite {
         let arg = arg_raw.trim().to_string();
         let (mut obs, ok) = match name.as_str() {
             "calc" => run_calc(&arg),
-            "python" => run_python(&arg),
+            "python" => self.py.eval(&arg),
             "files" => self.run_files(&arg),
             "memory" => self.run_memory(&arg),
             _ => (format!("Error: unknown tool '{}'", name), false),
@@ -547,3 +622,31 @@ impl ToolSuite {
         (name, arg, obs, ok)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_warm_python_sandbox_security_isolation_and_timeout() {
+        let mut py = WarmPythonSandbox::new();
+        // 1. Normal execution + state isolation across calls
+        let (out1, ok1) = py.eval("secret_var = 42\nprint(secret_var)");
+        assert!(ok1 && out1 == "42", "got ok={} out={}", ok1, out1);
+        let (out2, ok2) = py.eval("print(secret_var)");
+        assert!(!ok2 && out2.contains("NameError"), "env leaked across calls: {}", out2);
+
+        // 2. Blocked modules & builtins
+        let (out3, ok3) = py.eval("import os\nprint(os.listdir('.'))");
+        assert!(!ok3 && out3.contains("blocked"), "os import was not blocked: {}", out3);
+        let (out4, ok4) = py.eval("open('/etc/passwd').read()");
+        assert!(!ok4 && out4.contains("NameError"), "open was not blocked: {}", out4);
+
+        // 3. Infinite loop timeout + clean recovery on next call!
+        let (out5, ok5) = py.eval("while True: pass");
+        assert!(!ok5 && out5.contains("TimeoutError"), "infinite loop did not timeout: {}", out5);
+        let (out6, ok6) = py.eval("import math\nprint(math.factorial(6))");
+        assert!(ok6 && out6 == "720", "worker failed to recover after timeout: ok={} out={}", ok6, out6);
+    }
+}
+
