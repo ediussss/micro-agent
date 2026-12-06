@@ -214,6 +214,21 @@ class AgentSession:
                         continue
 
                 logits_step = fsm.apply_mask(last_logits) if use_fsm else last_logits
+                # Lightweight anti-loop guard: block 3+ consecutive identical non-digit tokens
+                # or repeated 2-token cycles (prevents OOD `vvvvv` / `TheTheThe` stalls without touching digits)
+                if len(segment_ids) >= 3:
+                    last_tok = segment_ids[-1]
+                    b = tok.decode_token_bytes(last_tok)
+                    is_digit_or_space = bool(b) and all(c in b"0123456789 " for c in b)
+                    if not is_digit_or_space and segment_ids[-2] == last_tok and segment_ids[-3] == last_tok:
+                        logits_step = logits_step.clone()
+                        logits_step[last_tok] = float("-inf")
+                if len(segment_ids) >= 6 and segment_ids[-2:] == segment_ids[-4:-2] == segment_ids[-6:-4]:
+                    cyc_tok = segment_ids[-2]
+                    b2 = tok.decode_token_bytes(cyc_tok)
+                    if not (b2 and all(c in b"0123456789 " for c in b2)):
+                        logits_step = logits_step.clone()
+                        logits_step[cyc_tok] = float("-inf")
                 nxt = _sample_next_token(logits_step, temperature=temperature, top_p=top_p)
 
                 segment_ids.append(nxt)

@@ -20,13 +20,13 @@ SPECIAL_TOKENS: List[str] = [
     "<|ans|>",
 ]
 
-# Pre-tokenization pattern:
+# Pre-tokenization pattern (canonical space-free splitting for PointerCopyHead parity):
 # 1. Single digits [0-9] are ALWAYS split individually (never merged into multi-digit chunks)
-# 2. Optional leading space + letters (English words / identifiers)
-# 3. Optional leading space + punctuation/operators
-# 4. Whitespace (preserving Python newlines & indentation)
+# 2. Words/identifiers split WITHOUT gluing leading spaces, so `topaz` after `<|obs|>`,
+#    `=`, `'`, or ` ` always maps to the EXACT same token IDs for zero-shot Pointer-Copy!
+# 3. Punctuation/operators and whitespace kept cleanly separated
 PRETOKEN_RE = re.compile(
-    r"[0-9]| ?[A-Za-z_]+| ?[^\sA-Za-z0-9_]+|\s+(?!\S)|\s+"
+    r"[0-9]|[A-Za-z_]+|[^\sA-Za-z0-9_]+|\s+"
 )
 
 

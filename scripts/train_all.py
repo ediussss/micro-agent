@@ -192,7 +192,7 @@ def main() -> None:
     parser.add_argument("--rft-steps", type=int, default=260)
     parser.add_argument("--batch-size", type=int, default=12)
     parser.add_argument("--pretrain-seq-len", type=int, default=128)
-    parser.add_argument("--sft-seq-len", type=int, default=256)
+    parser.add_argument("--sft-seq-len", type=int, default=320)
     parser.add_argument("--rft-rollout-limit", type=int, default=80)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()

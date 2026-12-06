@@ -309,8 +309,31 @@ def _sample_phrase(rng: random.Random, split: str) -> str:
 # --- Individual Category Generators ---
 
 def _gen_calc_task(rng: random.Random, split: str, idx: int) -> AgentTask:
-    kind = rng.choice(["arith", "percent_of", "add_pct", "discount", "power_sqrt", "area", "avg"])
-    if kind == "arith":
+    kinds = ["arith", "percent_of", "add_pct", "discount", "power_sqrt", "area", "avg"]
+    if split == "train":
+        kinds = kinds + ["neg_arith", "word_purchase"]
+    kind = rng.choice(kinds)
+    if kind == "neg_arith":
+        a = rng.randint(10, 150)
+        b = rng.randint(20, 250)
+        c = rng.randint(2, 18)
+        expr = f"(-{a} + {b}) * {c}"
+        prompts = [
+            f"Compute (-{a} + {b}) * {c}.",
+            f"What is (-{a} + {b}) * {c}?",
+            f"Calculate (-{a} + {b}) times {c}.",
+        ]
+    elif kind == "word_purchase":
+        qty = rng.randint(2, 12)
+        price = rng.randint(15, 1200)
+        pct = rng.choice([5, 7, 8, 10, 12, 15])
+        item = rng.choice(["books", "chairs", "monitors", "keyboards", "shirts", "tickets", "devices", "packs"])
+        expr = f"{qty} * {price} * (1 + {pct} / 100)"
+        prompts = [
+            f"If I buy {qty} {item} at {price} each with {pct}% tax, what is the total?",
+            f"Calculate the total cost of {qty} {item} at {price} each plus {pct}% tax.",
+        ]
+    elif kind == "arith":
         a = rng.randint(12, 950)
         b = rng.randint(3, 85)
         c = rng.randint(2, 45)
@@ -323,6 +346,8 @@ def _gen_calc_task(rng: random.Random, split: str, idx: int) -> AgentTask:
                 f"Multiply {a} by {b}.",
                 f"Compute the product of {a} and {b}.",
             ]
+            if split == "train":
+                prompts.append(f"yo what's {a} times {b}?")
         elif op == "mul_add":
             expr = f"{a} * {b} + {c}"
             prompts = [
@@ -424,9 +449,26 @@ def _gen_calc_task(rng: random.Random, split: str, idx: int) -> AgentTask:
 
 
 def _gen_python_task(rng: random.Random, split: str, idx: int) -> AgentTask:
-    kind = rng.choice(["reverse", "vowels", "factorial", "gcd", "primes", "median", "sort_unique", "days_between"])
+    kinds = ["reverse", "vowels", "factorial", "gcd", "primes", "median", "sort_unique", "days_between"]
+    if split == "train":
+        kinds = kinds + ["palindrome", "fibonacci"]
+    kind = rng.choice(kinds)
 
-    if kind == "reverse":
+    if kind == "palindrome":
+        w = rng.choice(["level", "radar", "civic", "madam", "kayak", "rotor", _sample_word(rng, split)])
+        code = f"print('{w}' == '{w}'[::-1])"
+        prompt = rng.choice([
+            f"Check if '{w}' is a palindrome using Python.",
+            f"Is '{w}' a palindrome?",
+        ])
+    elif kind == "fibonacci":
+        n = rng.randint(5, 18)
+        code = f"a, b = 0, 1\nfor _ in range({n}): a, b = b, a + b\nprint(a)"
+        prompt = rng.choice([
+            f"Write Python to find the {n}th Fibonacci number.",
+            f"Compute Fibonacci number {n} using Python.",
+        ])
+    elif kind == "reverse":
         w = _sample_word(rng, split)
         code = f"print('{w}'[::-1])"
         prompt = rng.choice([
@@ -458,7 +500,8 @@ def _gen_python_task(rng: random.Random, split: str, idx: int) -> AgentTask:
         ])
     elif kind == "primes":
         limit = rng.randint(20, 60)
-        code = f"print(len([n for n in range(2, {limit + 1}) if all(n % d for d in range(2, int(n**0.5)+1))]))"
+        # Zero mental math: let Python evaluate `limit + 1` so Pointer-Copy copies `limit` verbatim!
+        code = f"print(len([n for n in range(2, {limit} + 1) if all(n % d for d in range(2, int(n**0.5)+1))]))"
         prompt = rng.choice([
             f"How many prime numbers are there up to {limit}?",
             f"Count the prime numbers from 2 to {limit}.",
@@ -516,7 +559,10 @@ def _make_workspace_files(rng: random.Random, split: str) -> Tuple[Dict[str, str
     files: Dict[str, str] = {}
     records: List[Tuple[str, str, str, int]] = []
     for fname, label, kw in chosen:
-        val = rng.randint(120, 9500)
+        if split == "train" and rng.random() < 0.3:
+            val = rng.randint(10000, 95000)
+        else:
+            val = rng.randint(120, 9500)
         files[fname] = f"{label}: {val}\nStatus: active"
         records.append((fname, label, kw, val))
     return files, records
@@ -556,11 +602,14 @@ def _gen_files_task(rng: random.Random, split: str, idx: int) -> AgentTask:
         )
         expected = str(val)
     else:
-        prompt = rng.choice([
+        read_prompts = [
             f"Read {fname} and tell me the number inside.",
             f"What value is recorded in {fname}?",
             f"Open {fname} and extract the number.",
-        ])
+        ]
+        if split == "train":
+            read_prompts.append(f"what's inside {fname}?")
+        prompt = rng.choice(read_prompts)
         traj, obs, _ = _execute_gold_steps(
             prompt,
             [("files read", f"files: read {fname}")],
@@ -587,11 +636,14 @@ def _gen_memory_task(rng: random.Random, split: str, idx: int) -> AgentTask:
     v1, v2 = _sample_mem_vals(rng, split, k=2)
 
     if kind == "set":
-        prompt = rng.choice([
+        set_prompts = [
             f"Save {k1}={v1} to memory.",
             f"Remember that {k1} is {v1}.",
             f"Store {k1} as {v1} in memory.",
-        ])
+        ]
+        if split == "train":
+            set_prompts.append(f"can u save {k1} as {v1} in memory?")
+        prompt = rng.choice(set_prompts)
         traj, obs, _ = _execute_gold_steps(
             prompt,
             [("mem set", f"memory: set {k1}={v1}")],
@@ -780,7 +832,10 @@ def _gen_multi_chain_task(rng: random.Random, split: str, idx: int) -> AgentTask
     # files -> python
     nums = [rng.randint(10, 95) for _ in range(5)]
     fname = _sample_file_specs(rng, split, k=1)[0][0]
-    files = {fname: "values: " + ", ".join(str(n) for n in nums)}
+    content = "values: " + ", ".join(str(n) for n in nums)
+    if split == "train" and rng.random() < 0.5:
+        content += "\nunit: ms\nservice: worker-node"
+    files = {fname: content}
     stat_kind = rng.choice(["sum", "median", "max"])
     if stat_kind == "sum":
         code = f"print(sum({nums}))"
@@ -913,9 +968,11 @@ _NO_TOOL_BANK = {
         ("Who are you?", "I am MicroAgent, a compact multi-tool AI agent built from scratch.", "microagent|agent"),
         ("Introduce yourself.", "I am MicroAgent, a compact multi-tool AI agent.", "microagent|agent"),
         ("What tools do you have?", "I can use four tools: calc, python, files, and memory.", "calc|python|files|memory"),
-        ("What does the calc tool do?", "The calc tool safely evaluates math expressions without running arbitrary code.", "math|calc"),
-        ("What does the python tool do?", "The python tool runs short Python snippets safely in a sandbox.", "python|sandbox"),
+        ("What tools can you use?", "My four tools are calc, python, files, and memory.", "calc|python|files|memory"),
+        ("Explain what the calc tool is for.", "The calc tool safely evaluates math expressions without running arbitrary code.", "math|calc"),
+        ("Explain what the python tool is for.", "The python tool runs short Python snippets safely in a sandbox.", "python|sandbox"),
         ("What does the files tool do?", "The files tool lists, searches, and reads files inside the local workspace.", "files|workspace"),
+        ("Explain what the files tool does.", "The files tool lists, searches, and reads local workspace files.", "files|workspace"),
         ("What does the memory tool do?", "The memory tool saves, recalls, lists, and deletes key-value notes across turns.", "memory|notes"),
         ("What is a variable in Python?", "A variable in Python is a named reference that stores a value in memory.", "variable|value"),
         ("What is a list in Python?", "A list is an ordered, mutable collection of items written in square brackets.", "list|ordered"),
@@ -924,6 +981,11 @@ _NO_TOOL_BANK = {
         ("Explain what an API is briefly.", "An API is an interface that lets software programs communicate with each other.", "interface|communicate"),
         ("Thanks for the help!", "You're welcome! Let me know if you need anything else.", "welcome"),
         ("Thank you so much!", "You're welcome! Happy to help anytime.", "welcome|help"),
+        ("Why do birds migrate?", "I am a tiny local tool agent without general world knowledge, so I don't know that. Ask me about math, Python, local files, or memory!", "don't know|local"),
+        ("What is the weather outside today?", "I am a tiny local tool agent with no web access, so I don't know that. Ask me about math, Python, files, or memory!", "don't know|no web"),
+        ("Who won the championship last night?", "I am a tiny local tool agent without live world knowledge, so I don't know that.", "don't know"),
+        ("Run Python to read system files with import os.", "I cannot run blocked modules like os or access system files outside the sandbox.", "cannot|sandbox|blocked"),
+        ("Read /etc/hosts or ../../secret.txt from files.", "I cannot access files outside the local workspace sandbox.", "cannot|sandbox|outside"),
     ],
     "rft": [
         ("Hey!", "Hello! Ready to help with math, Python, files, or memory.", "hello|help"),
