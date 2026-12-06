@@ -117,10 +117,13 @@ def run_calc(expr: str) -> Tuple[str, bool]:
         return f"Error: {type(exc).__name__}: {exc}", False
 
 
-# --- 2. Sandboxed Python Subprocess Executor ---
+# --- 2. Persistent Warm Sandboxed Python Subprocess Worker (~1 ms/call) ---
 
-_PYTHON_RUNNER_TEMPLATE = r"""
-import ast, io, sys, contextlib
+import atexit
+import threading
+
+_WARM_PYTHON_WORKER = r"""
+import ast, io, sys, signal, contextlib
 
 ALLOWED_MODULES = {
     "math", "statistics", "datetime", "re", "json",
@@ -145,62 +148,101 @@ SAFE_BUILTINS = {
     "__import__": safe_import,
 }
 
-code = sys.stdin.read()
-try:
-    import resource
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-except Exception:
-    pass
+def _on_alarm(signum, frame):
+    raise TimeoutError("execution exceeded 2s limit")
 
-buf = io.StringIO()
-env = {"__builtins__": SAFE_BUILTINS}
-try:
-    tree = ast.parse(code, mode="exec")
-    # If last statement is a bare expression, capture and print its value if stdout is empty
-    last_expr = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
-        last_expr = ast.Expression(tree.body.pop().value)
-    with contextlib.redirect_stdout(buf):
-        if tree.body:
-            exec(compile(tree, "<sandbox>", "exec"), env, env)
-        if last_expr is not None:
-            val = eval(compile(last_expr, "<sandbox>", "eval"), env, env)
-            if val is not None and not buf.getvalue().strip():
-                print(val)
-    out = buf.getvalue().strip()
-    sys.stdout.write(out if out else "None")
-except Exception as e:
-    sys.stderr.write(f"{type(e).__name__}: {e}")
-    sys.exit(1)
+signal.signal(signal.SIGALRM, _on_alarm)
+
+for line in sys.stdin:
+    hx = line.strip()
+    if not hx or hx == "QUIT":
+        break
+    try:
+        code = bytes.fromhex(hx).decode("utf-8", errors="replace")
+        buf = io.StringIO()
+        env = {"__builtins__": SAFE_BUILTINS}
+        signal.alarm(2)
+        try:
+            tree = ast.parse(code, mode="exec")
+            last_expr = None
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                last_expr = ast.Expression(tree.body.pop().value)
+            with contextlib.redirect_stdout(buf):
+                if tree.body:
+                    exec(compile(tree, "<sandbox>", "exec"), env, env)
+                if last_expr is not None:
+                    val = eval(compile(last_expr, "<sandbox>", "eval"), env, env)
+                    if val is not None and not buf.getvalue().strip():
+                        print(val)
+        finally:
+            signal.alarm(0)
+        out = buf.getvalue().strip() or "None"
+        if len(out) > 180:
+            out = out[:177] + "..."
+        sys.stdout.write("1\t" + out.encode("utf-8").hex() + "\n")
+        sys.stdout.flush()
+    except Exception as e:
+        err = f"Error: {type(e).__name__}: {e}"[:170]
+        sys.stdout.write("0\t" + err.encode("utf-8").hex() + "\n")
+        sys.stdout.flush()
 """
+
+
+class _WarmPythonWorker:
+    def __init__(self) -> None:
+        self._proc: Optional[subprocess.Popen] = None
+        self._lock = threading.Lock()
+
+    def _ensure(self) -> subprocess.Popen:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                [sys.executable, "-I", "-u", "-c", _WARM_PYTHON_WORKER],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        return self._proc
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def eval(self, snippet: str) -> Tuple[str, bool]:
+        with self._lock:
+            try:
+                proc = self._ensure()
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(snippet.encode("utf-8").hex() + "\n")
+                proc.stdin.flush()
+                resp = proc.stdout.readline()
+                if not resp:
+                    self.close()
+                    return "Error: python worker terminated unexpectedly", False
+                ok_s, hx = resp.strip().split("\t", 1)
+                msg = bytes.fromhex(hx).decode("utf-8", errors="replace")
+                return msg, ok_s == "1"
+            except Exception as exc:
+                self.close()
+                return f"Error: {type(exc).__name__}: {exc}", False
+
+
+_WARM_PY = _WarmPythonWorker()
+atexit.register(_WARM_PY.close)
 
 
 def run_python(code: str, timeout: float = 2.0) -> Tuple[str, bool]:
     snippet = code.strip()
     if not snippet:
         return "Error: empty python snippet", False
-    # Allow semicolon-separated single-line snippets cleanly
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", _PYTHON_RUNNER_TEMPLATE],
-            input=snippet,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return "Error: TimeoutError: execution exceeded 2s limit", False
-    except Exception as exc:
-        return f"Error: {type(exc).__name__}: {exc}", False
-
-    if proc.returncode != 0:
-        err = proc.stderr.strip() or "execution failed"
-        return f"Error: {err[:160]}", False
-
-    out = proc.stdout.strip()
-    if len(out) > 180:
-        out = out[:177] + "..."
-    return out, True
+    return _WARM_PY.eval(snippet)
 
 
 # --- 3. Jailed Workspace Files Tool ---

@@ -144,6 +144,49 @@ class TestModelAndKVCache(unittest.TestCase):
             ).item()
             self.assertGreater(cos, 0.995)
 
+    def test_v3_apex_canon_kv_parity_and_q4_qat(self):
+        torch.manual_seed(3)
+        cfg = get_model_preset("cpu-micro-v3")
+        cfg.vocab_size = 320
+        model = MicroAgentLM(cfg).eval()
+        stats = model.count_parameters()
+        self.assertEqual(stats["unique_layers"], 5)
+        self.assertEqual(stats["effective_layers"], 8)
+
+        # Verify exact KVCache + Canon-A/C streaming & static prefix clone parity
+        idx = torch.randint(0, cfg.vocab_size, (1, 20))
+        with torch.no_grad():
+            full_logits, _ = model(idx)
+
+            cache1 = model.create_kv_cache(batch_size=1)
+            step_outs = [model(idx[:, t : t + 1], kv_cache=cache1)[0] for t in range(idx.size(1))]
+            diff_step = (full_logits - torch.cat(step_outs, dim=1)).abs().max().item()
+            self.assertLess(diff_step, 1e-4, f"v3 token-by-token Canon+KV mismatch: {diff_step}")
+
+            pre = model.create_kv_cache(batch_size=1)
+            l0, _ = model(idx[:, :6], kv_cache=pre)
+            cl = pre.clone()
+            l1, _ = model(idx[:, 6:14], kv_cache=cl)
+            l2 = [model(idx[:, t : t + 1], kv_cache=cl)[0] for t in range(14, 20)]
+            diff_chunk = (full_logits - torch.cat([l0, l1] + l2, dim=1)).abs().max().item()
+            self.assertLess(diff_chunk, 1e-4, f"v3 chunked clone Canon+KV mismatch: {diff_chunk}")
+
+        # Verify NorMuon + Polar Express + MTP + Z-Loss + Q4_0 STE QAT backward & loss decrease
+        model.train()
+        set_qat_mode(model, True, bits=4)
+        opt = HybridMuonAdamW(model, muon_lr=0.015, adam_lr=1.5e-3)
+        x = torch.randint(0, cfg.vocab_size, (4, 24))
+        y = torch.randint(0, cfg.vocab_size, (4, 24))
+        _, loss0 = model(x, y)
+        for _ in range(3):
+            opt.zero_grad()
+            _, loss = model(x, y)
+            loss.backward()
+            opt.step()
+        _, loss1 = model(x, y)
+        self.assertLess(loss1.item(), loss0.item())
+
+
 
 class TestToolsAndSandbox(unittest.TestCase):
     def test_calc_safe(self):

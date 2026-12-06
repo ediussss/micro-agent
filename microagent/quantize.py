@@ -17,6 +17,18 @@ def fake_quantize_per_channel_int8(weight: torch.Tensor) -> torch.Tensor:
     return weight + (q - weight).detach()
 
 
+def fake_quantize_group32_int4(weight: torch.Tensor, block_size: int = 32) -> torch.Tensor:
+    """Straight-Through Estimator (STE) group-32 symmetric INT4 (Q4_0 [-7, 7]) fake quantization."""
+    rows, cols = weight.shape
+    if cols % block_size != 0:
+        return fake_quantize_per_channel_int8(weight)
+    blocks = weight.view(rows, cols // block_size, block_size)
+    scale = blocks.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+    q = torch.clamp(torch.round(blocks / scale), -7.0, 7.0) * scale
+    q_flat = q.view(rows, cols)
+    return weight + (q_flat - weight).detach()
+
+
 def pack_tensor_int8(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Pack a 2D FP32 weight matrix into (int8_weight, fp16_scale_per_row)."""
     w = weight.detach().float()
@@ -26,14 +38,20 @@ def pack_tensor_int8(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 class QATLinear(nn.Linear):
-    """Drop-in nn.Linear with toggleable Straight-Through Estimator INT8 QAT."""
+    """Drop-in nn.Linear with toggleable Straight-Through Estimator INT8 or Q4_0 INT4 QAT."""
 
     def __init__(self, in_features: int, out_features: int, bias: bool = False):
         super().__init__(in_features, out_features, bias=bias)
         self.qat_enabled: bool = False
+        self.qat_bits: int = 8
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = fake_quantize_per_channel_int8(self.weight) if self.qat_enabled else self.weight
+        if not self.qat_enabled:
+            w = self.weight
+        elif self.qat_bits == 4:
+            w = fake_quantize_group32_int4(self.weight)
+        else:
+            w = fake_quantize_per_channel_int8(self.weight)
         return F.linear(x, w, self.bias)
 
 
@@ -95,13 +113,16 @@ class Int8PackedEmbedding(nn.Module):
         return rows * scales
 
 
-def set_qat_mode(model: nn.Module, enabled: bool) -> None:
-    """Enable or disable STE INT8 QAT across all QATLinear layers and tied embedding."""
+def set_qat_mode(model: nn.Module, enabled: bool, bits: int = 8) -> None:
+    """Enable or disable STE INT8 / Q4_0 INT4 QAT across all QATLinear layers and tied embedding."""
     if hasattr(model, "qat_enabled"):
         model.qat_enabled = enabled
+    if hasattr(model, "qat_bits"):
+        model.qat_bits = bits
     for mod in model.modules():
         if isinstance(mod, QATLinear):
             mod.qat_enabled = enabled
+            mod.qat_bits = bits
 
 
 def convert_to_int8_packed(model: nn.Module) -> nn.Module:

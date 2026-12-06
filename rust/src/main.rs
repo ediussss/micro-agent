@@ -51,14 +51,16 @@ fn cmd_chat(args: &[String]) {
 
     let (model, tok) = MicroAgentModel::load(&model_path).expect("Failed to load .magent model");
     let quant_str = if model.cfg.quant_mode == 1 { "INT8" } else { "INT4-Q4_0" };
+    let n_eff = model.cfg.n_effective_layers();
+    let d_model = model.cfg.d_model;
     let size_mb = fs::metadata(&model_path).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
     let mut rt = AgentRuntime::new(model, tok, 4, !unconstrained);
     let mut tools = ToolSuite::new(&workspace, BTreeMap::new());
     let boot_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "=== MicroAgent-RS ({}, {:.2} MB, 10 eff. layers | boot {:.1} ms | RSS {:.1} MB) ===",
-        quant_str, size_mb, boot_ms, read_rss_mb()
+        "=== MicroAgent-RS ({}, {:.2} MB, d={} {} eff. layers | boot {:.1} ms | RSS {:.1} MB) ===",
+        quant_str, size_mb, d_model, n_eff, boot_ms, read_rss_mb()
     );
     println!("Workspace: {} | Tools: calc, python, files, memory", tools.workspace_root.display());
     println!("Type 'quit' or 'reset'.\n");

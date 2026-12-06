@@ -31,12 +31,52 @@ from microagent.tokenizer import ByteBPETokenizer
 from microagent.tools import build_default_tools
 
 
-def cosine_warmup_scale(step: int, total_steps: int, warmup_ratio: float = 0.08, min_scale: float = 0.08) -> float:
+def wsd_lr_scale(
+    step: int,
+    total_steps: int,
+    warmup_ratio: float = 0.08,
+    decay_ratio: float = 0.22,
+    min_scale: float = 0.05,
+    stable_only: bool = False,
+) -> float:
+    """Warmup-Stable-Decay (WSD) with 1 - sqrt(t) decay (Wen et al. 2024; IMU-1 Jan 2026)."""
     warmup = max(1, int(total_steps * warmup_ratio))
     if step < warmup:
         return (step + 1) / warmup
-    progress = (step - warmup) / max(1, total_steps - warmup)
-    return min_scale + 0.5 * (1.0 - min_scale) * (1.0 + math.cos(math.pi * min(1.0, progress)))
+    if stable_only:
+        return 1.0
+    decay_start = int(total_steps * (1.0 - decay_ratio))
+    if step < decay_start:
+        return 1.0
+    p = (step - decay_start) / max(1, total_steps - decay_start)
+    return min_scale + (1.0 - min_scale) * (1.0 - math.sqrt(min(1.0, p)))
+
+
+class TailEMA:
+    """Lightweight post-decay Exponential Moving Average of model weights (IMU-1 +1.4% boost)."""
+
+    def __init__(self, decay: float = 0.92):
+        self.decay = decay
+        self.shadow: Dict[str, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        for k, v in model.state_dict().items():
+            if not v.is_floating_point():
+                continue
+            if k not in self.shadow:
+                self.shadow[k] = v.detach().clone()
+            else:
+                self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
+
+    @torch.no_grad()
+    def apply_to(self, model: torch.nn.Module) -> None:
+        if not self.shadow:
+            return
+        sd = model.state_dict()
+        for k, v in self.shadow.items():
+            if k in sd:
+                sd[k].copy_(v)
 
 
 def build_padded_batch(
@@ -67,7 +107,7 @@ def eval_pretrain_loss(
     batch_size: int,
     seq_len: int,
     device: torch.device,
-    iters: int = 6,
+    iters: int = 8,
 ) -> float:
     model.eval()
     losses = []
@@ -90,7 +130,7 @@ def eval_sft_loss(
     pad_id: int,
     max_seq_len: int,
     device: torch.device,
-    iters: int = 8,
+    iters: int = 12,
 ) -> float:
     model.eval()
     rng = random.Random(999)
@@ -161,12 +201,12 @@ def load_or_gen_sft_pairs(
     tok: ByteBPETokenizer, cache_dir: str, seq2: int, seed: int
 ) -> Tuple[List[Tuple[List[int], List[int]]], List[Tuple[List[int], List[int]]]]:
     os.makedirs(cache_dir, exist_ok=True)
-    sft_cache = os.path.join(cache_dir, "sft_train_openvocab.json")
+    sft_cache = os.path.join(cache_dir, "sft_train_v3_10k.json")
     if os.path.isfile(sft_cache):
         with open(sft_cache, "r", encoding="utf-8") as f:
             raw_trajs = json.load(f)
     else:
-        print("[stage2] Generating 2,600 open-vocabulary real-tool trajectories...", flush=True)
+        print("[stage2] Generating 10,000 open-vocabulary real-tool v3 trajectories...", flush=True)
         train_tasks = generate_dataset(split="train")
         raw_trajs = [t.gold_trajectory for t in train_tasks if t.gold_trajectory]
         with open(sft_cache, "w", encoding="utf-8") as f:
@@ -175,25 +215,36 @@ def load_or_gen_sft_pairs(
     encoded_pairs = [encode_sft_trajectory(tok, tr, max_seq_len=seq2) for tr in raw_trajs]
     rng = random.Random(seed + 7)
     rng.shuffle(encoded_pairs)
-    n_val = max(64, len(encoded_pairs) // 10)
+    n_val = max(200, min(400, len(encoded_pairs) // 25))
     return encoded_pairs[n_val:], encoded_pairs[:n_val]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train MicroAgentLM across 3 curriculum stages")
-    parser.add_argument("--preset", type=str, default="cpu-micro", choices=["cpu-micro", "gpu-small", "gpu-medium"])
-    parser.add_argument("--stage", type=str, default="all", choices=["all", "1", "2", "3"])
+    parser = argparse.ArgumentParser(description="Train MicroAgentLM across curriculum stages")
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default="cpu-micro-v3",
+        choices=["cpu-micro", "cpu-micro-v3", "gpu-small", "gpu-medium"],
+    )
+    parser.add_argument(
+        "--stage",
+        type=str,
+        default="all",
+        choices=["all", "1", "2", "2a", "2b", "3", "3q4"],
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--tokenizer", type=str, default="checkpoints/tokenizer.json")
-    parser.add_argument("--ckpt-dir", type=str, default="checkpoints")
+    parser.add_argument("--ckpt-dir", type=str, default="checkpoints/v3")
     parser.add_argument("--cache-dir", type=str, default="data_cache")
-    parser.add_argument("--pretrain-steps", type=int, default=350)
-    parser.add_argument("--sft-steps", type=int, default=650)
-    parser.add_argument("--rft-steps", type=int, default=260)
+    parser.add_argument("--pretrain-steps", type=int, default=550)
+    parser.add_argument("--sft-steps", type=int, default=550)
+    parser.add_argument("--rft-steps", type=int, default=320)
+    parser.add_argument("--q4-steps", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=12)
-    parser.add_argument("--pretrain-seq-len", type=int, default=128)
-    parser.add_argument("--sft-seq-len", type=int, default=320)
-    parser.add_argument("--rft-rollout-limit", type=int, default=80)
+    parser.add_argument("--pretrain-seq-len", type=int, default=160)
+    parser.add_argument("--sft-seq-len", type=int, default=288)
+    parser.add_argument("--rft-rollout-limit", type=int, default=160)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -228,6 +279,7 @@ def main() -> None:
             "stage1_pretrain": [],
             "stage2_sft": [],
             "stage3_rft_qat": [],
+            "stage3_q4_qat": [],
             "rft_rollout_summary": {},
             "timings_sec": {},
         }
@@ -241,41 +293,45 @@ def main() -> None:
     )
 
     stage1_path = os.path.join(args.ckpt_dir, "stage1_pretrain.pt")
+    stage2a_path = os.path.join(args.ckpt_dir, "stage2a_sft_stable.pt")
     stage2_path = os.path.join(args.ckpt_dir, "stage2_sft.pt")
+    fp32_path = os.path.join(args.ckpt_dir, "stage3_fp32.pt")
     seq2 = min(args.sft_seq_len, cfg.max_seq_len)
 
     # =========================================================================
-    # STAGE 1: MINI PRETRAINING + INDUCTION-HEAD COPY WARMUP
+    # STAGE 1: BASE PRETRAINING + INDUCTION-COPY WARMUP (NorMuon + PolarExpress + WSD + EMA)
     # =========================================================================
     if args.stage in ("all", "1"):
-        print("\n=== STAGE 1: Mini Pretraining + Induction-Head Copy Warmup (Muon + AdamW) ===", flush=True)
+        print("\n=== STAGE 1: v3 Pretraining + 22K Copy Warmup (NorMuon + PolarExpress + WSD + EMA) ===", flush=True)
         history["stage1_pretrain"] = []
         t1 = time.perf_counter()
-        raw_text = load_pretrain_corpus(args.cache_dir)
-        token_cache_path = os.path.join(args.cache_dir, f"pretrain_ids_v2_{tok.vocab_size}.pt")
+        token_cache_path = os.path.join(args.cache_dir, f"pretrain_ids_v3_{tok.vocab_size}.pt")
         if os.path.isfile(token_cache_path):
             all_ids = torch.load(token_cache_path, map_location="cpu", weights_only=True)
         else:
+            raw_text = load_pretrain_corpus(args.cache_dir)
             print("[stage1] Tokenizing pretraining + induction-copy corpus...", flush=True)
             all_ids = torch.tensor(tok.encode(raw_text, allow_special=False), dtype=torch.long)
             torch.save(all_ids, token_cache_path)
 
-        split_idx = int(0.92 * len(all_ids))
+        split_idx = int(0.94 * len(all_ids))
         train_ids = all_ids[:split_idx]
         val_ids = all_ids[split_idx:]
         print(f"[stage1] Pretrain tokens: train={len(train_ids):,} | val={len(val_ids):,}", flush=True)
 
-        opt1 = HybridMuonAdamW(model, muon_lr=0.025, adam_lr=3e-3, weight_decay=0.01)
-        print(f"[stage1] Optimizer split -> Muon: {opt1.param_counts[0]:,} | AdamW: {opt1.param_counts[1]:,}", flush=True)
+        opt1 = HybridMuonAdamW(model, muon_lr=0.025, adam_lr=3e-3, weight_decay=0.015)
+        ema1 = TailEMA(decay=0.92)
+        print(f"[stage1] Optimizer split -> NorMuon: {opt1.param_counts[0]:,} | CautiousAdamW: {opt1.param_counts[1]:,}", flush=True)
 
         seq1 = min(args.pretrain_seq_len, cfg.max_seq_len - 1)
         max_start = len(train_ids) - seq1 - 1
-        eval_every_1 = max(25, args.pretrain_steps // 7)
+        eval_every_1 = max(25, args.pretrain_steps // 8)
+        ema_start_1 = int(args.pretrain_steps * 0.78)
 
         model.train()
         running_loss = 0.0
         for step in range(1, args.pretrain_steps + 1):
-            opt1.set_lr_scale(cosine_warmup_scale(step - 1, args.pretrain_steps))
+            opt1.set_lr_scale(wsd_lr_scale(step - 1, args.pretrain_steps))
             ix = torch.randint(0, max_start, (args.batch_size,))
             x = torch.stack([train_ids[i : i + seq1] for i in ix]).to(device)
             y = torch.stack([train_ids[i + 1 : i + seq1 + 1] for i in ix]).to(device)
@@ -286,10 +342,12 @@ def main() -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt1.step()
+            if step >= ema_start_1:
+                ema1.update(model)
             running_loss += loss.item()
 
             if step == 1 or step % eval_every_1 == 0 or step == args.pretrain_steps:
-                val_loss = eval_pretrain_loss(model, val_ids, args.batch_size, seq1, device, iters=6)
+                val_loss = eval_pretrain_loss(model, val_ids, args.batch_size, seq1, device, iters=8)
                 denom = 1 if step == 1 else (step % eval_every_1 or eval_every_1)
                 avg_tr = running_loss / denom
                 running_loss = 0.0
@@ -302,6 +360,9 @@ def main() -> None:
                     {"step": step, "train_loss": round(avg_tr, 4), "val_loss": round(val_loss, 4), "elapsed_sec": round(elapsed, 1)}
                 )
 
+        ema1.apply_to(model)
+        ema_val = eval_pretrain_loss(model, val_ids, args.batch_size, seq1, device, iters=8)
+        print(f"[stage1] Post-EMA val_loss={ema_val:.4f}", flush=True)
         history["timings_sec"]["stage1_pretrain"] = round(time.perf_counter() - t1, 1)
         torch.save({"config": cfg.to_dict(), "state_dict": model.state_dict(), "stage": "stage1_pretrain"}, stage1_path)
         with open(hist_path, "w", encoding="utf-8") as f:
@@ -309,29 +370,50 @@ def main() -> None:
         print(f"[stage1] Saved {stage1_path}", flush=True)
 
     # =========================================================================
-    # STAGE 2: OPEN-VOCABULARY COMPOSITIONAL AGENT SFT (Loss-Masked)
+    # STAGE 2 / 2a / 2b: 10K OPEN-VOCAB COMPOSITIONAL AGENT SFT (WSD + Tail EMA)
     # =========================================================================
-    if args.stage in ("all", "2"):
-        if args.stage == "2":
+    if args.stage in ("all", "2", "2a", "2b"):
+        if args.stage in ("2", "2a"):
             ckpt1 = torch.load(stage1_path, map_location=device, weights_only=False)
             model.load_state_dict(ckpt1["state_dict"])
-            print(f"[stage2] Loaded Stage-1 checkpoint from {stage1_path}", flush=True)
+            print(f"[stage{args.stage}] Loaded Stage-1 checkpoint from {stage1_path}", flush=True)
+            history["stage2_sft"] = []
+        elif args.stage == "2b":
+            ckpt2a = torch.load(stage2a_path, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt2a["state_dict"])
+            print(f"[stage2b] Loaded Stage-2a stable checkpoint from {stage2a_path}", flush=True)
 
-        print("\n=== STAGE 2: Open-Vocab Compositional Agent SFT (Loss-Masked) ===", flush=True)
-        history["stage2_sft"] = []
+        is_stable_phase = args.stage == "2a"
+        is_decay_phase = args.stage == "2b"
+        phase_lbl = "stage2a-stable" if is_stable_phase else ("stage2b-decay" if is_decay_phase else "stage2")
+        print(f"\n=== STAGE {phase_lbl.upper()}: 10K Open-Vocab Agent SFT (NorMuon + WSD + EMA) ===", flush=True)
         t2 = time.perf_counter()
         sft_train, sft_val = load_or_gen_sft_pairs(tok, args.cache_dir, seq2, args.seed)
         avg_toks = sum(len(x) for x, _ in sft_train) / len(sft_train)
-        print(f"[stage2] Trajectories: train={len(sft_train)} | val={len(sft_val)} | avg_len={avg_toks:.1f} tokens", flush=True)
+        print(f"[{phase_lbl}] Trajectories: train={len(sft_train)} | val={len(sft_val)} | avg_len={avg_toks:.1f} tok", flush=True)
 
-        opt2 = HybridMuonAdamW(model, muon_lr=0.022, adam_lr=2.2e-3, weight_decay=0.01)
+        opt2 = HybridMuonAdamW(
+            model,
+            muon_lr=0.018 if is_decay_phase else 0.022,
+            adam_lr=1.8e-3 if is_decay_phase else 2.2e-3,
+            weight_decay=0.015,
+        )
+        ema2 = TailEMA(decay=0.92)
         eval_every_2 = max(25, args.sft_steps // 8)
-        rng_sft = random.Random(args.seed + 13)
+        ema_start_2 = int(args.sft_steps * 0.72) if not is_stable_phase else args.sft_steps + 1
+        rng_sft = random.Random(args.seed + (53 if is_decay_phase else 13))
         running_loss = 0.0
         model.train()
 
         for step in range(1, args.sft_steps + 1):
-            opt2.set_lr_scale(cosine_warmup_scale(step - 1, args.sft_steps))
+            if is_stable_phase:
+                sc = wsd_lr_scale(step - 1, args.sft_steps, warmup_ratio=0.08, stable_only=True)
+            elif is_decay_phase:
+                # 55% stable continuation then smooth 45% 1-sqrt decay!
+                sc = wsd_lr_scale(step - 1, args.sft_steps, warmup_ratio=0.02, decay_ratio=0.45, min_scale=0.04)
+            else:
+                sc = wsd_lr_scale(step - 1, args.sft_steps, warmup_ratio=0.08, decay_ratio=0.25, min_scale=0.05)
+            opt2.set_lr_scale(sc)
             x, y = build_padded_batch(sft_train, args.batch_size, tok.pad_id, seq2, rng_sft, device)
             opt2.zero_grad()
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
@@ -339,30 +421,38 @@ def main() -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt2.step()
+            if step >= ema_start_2:
+                ema2.update(model)
             running_loss += loss.item()
 
             if step == 1 or step % eval_every_2 == 0 or step == args.sft_steps:
-                val_loss = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=8)
+                val_loss = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=12)
                 denom = 1 if step == 1 else (step % eval_every_2 or eval_every_2)
                 avg_tr = running_loss / denom
                 running_loss = 0.0
                 elapsed = time.perf_counter() - t2
                 print(
-                    f"[stage2] step {step:4d}/{args.sft_steps} | train={avg_tr:.4f} | val={val_loss:.4f} | {elapsed:.1f}s",
+                    f"[{phase_lbl}] step {step:4d}/{args.sft_steps} | train={avg_tr:.4f} | val={val_loss:.4f} | {elapsed:.1f}s",
                     flush=True,
                 )
                 history["stage2_sft"].append(
-                    {"step": step, "train_loss": round(avg_tr, 4), "val_loss": round(val_loss, 4), "elapsed_sec": round(elapsed, 1)}
+                    {"phase": phase_lbl, "step": step, "train_loss": round(avg_tr, 4), "val_loss": round(val_loss, 4), "elapsed_sec": round(elapsed, 1)}
                 )
 
-        history["timings_sec"]["stage2_sft"] = round(time.perf_counter() - t2, 1)
-        torch.save({"config": cfg.to_dict(), "state_dict": model.state_dict(), "stage": "stage2_sft"}, stage2_path)
+        if not is_stable_phase:
+            ema2.apply_to(model)
+            ema_val = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=12)
+            print(f"[{phase_lbl}] Post-EMA val_loss={ema_val:.4f}", flush=True)
+
+        history["timings_sec"][phase_lbl] = round(time.perf_counter() - t2, 1)
+        out_p = stage2a_path if is_stable_phase else stage2_path
+        torch.save({"config": cfg.to_dict(), "state_dict": model.state_dict(), "stage": phase_lbl}, out_p)
         with open(hist_path, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
-        print(f"[stage2] Saved {stage2_path}", flush=True)
+        print(f"[{phase_lbl}] Saved {out_p}", flush=True)
 
     # =========================================================================
-    # STAGE 3: VERIFIER-GUIDED RFT + STE INT8 QAT + ~1.5 MB INT8 EXPORT
+    # STAGE 3: LIVE VERIFIER-GUIDED RFT + STE INT8 QAT + TAIL EMA
     # =========================================================================
     if args.stage in ("all", "3"):
         if args.stage == "3":
@@ -370,7 +460,7 @@ def main() -> None:
             model.load_state_dict(ckpt2["state_dict"])
             print(f"[stage3] Loaded Stage-2 checkpoint from {stage2_path}", flush=True)
 
-        print("\n=== STAGE 3: Verifier-Guided RFT + STE INT8 QAT ===", flush=True)
+        print("\n=== STAGE 3: Verifier-Guided RFT + STE INT8 QAT + Tail EMA ===", flush=True)
         history["stage3_rft_qat"] = []
         t3 = time.perf_counter()
         sft_train, sft_val = load_or_gen_sft_pairs(tok, args.cache_dir, seq2, args.seed)
@@ -387,26 +477,29 @@ def main() -> None:
             flush=True,
         )
 
-        # Mix verified self-play winners + failure-driven repairs (1x each) + rich open-vocab SFT replay buffer
         rng_rft = random.Random(args.seed + 29)
         rft_pool_pairs: List[Tuple[List[int], List[int]]] = []
         for w in winners:
             rft_pool_pairs.append(encode_sft_trajectory(tok, w, max_seq_len=seq2))
         for r in repairs:
-            rft_pool_pairs.append(encode_sft_trajectory(tok, r, max_seq_len=seq2))
-        # Strong open-vocab SFT replay ensures QAT adapts smoothly without narrowing entity copying
-        replay_count = min(len(sft_train), max(900, len(rft_pool_pairs) * 6))
+            pair = encode_sft_trajectory(tok, r, max_seq_len=seq2)
+            # 2x targeted reinforcement on actual live failure modes!
+            rft_pool_pairs.append(pair)
+            rft_pool_pairs.append(pair)
+        replay_count = min(len(sft_train), max(2400, len(rft_pool_pairs) * 10))
         rft_pool_pairs.extend(rng_rft.sample(sft_train, replay_count))
         print(f"[stage3] RFT+Replay pool size: {len(rft_pool_pairs)} | Enabling STE INT8 QAT...", flush=True)
 
-        set_qat_mode(model, True)
-        opt3 = HybridMuonAdamW(model, muon_lr=0.008, adam_lr=8e-4, weight_decay=0.01)
-        eval_every_3 = max(25, args.rft_steps // 5)
+        set_qat_mode(model, True, bits=8)
+        opt3 = HybridMuonAdamW(model, muon_lr=0.008, adam_lr=8e-4, weight_decay=0.015)
+        ema3 = TailEMA(decay=0.92)
+        eval_every_3 = max(25, args.rft_steps // 6)
+        ema_start_3 = int(args.rft_steps * 0.72)
         running_loss = 0.0
         model.train()
 
         for step in range(1, args.rft_steps + 1):
-            opt3.set_lr_scale(cosine_warmup_scale(step - 1, args.rft_steps, warmup_ratio=0.1, min_scale=0.05))
+            opt3.set_lr_scale(wsd_lr_scale(step - 1, args.rft_steps, warmup_ratio=0.10, decay_ratio=0.30, min_scale=0.04))
             x, y = build_padded_batch(rft_pool_pairs, args.batch_size, tok.pad_id, seq2, rng_rft, device)
             opt3.zero_grad()
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
@@ -414,53 +507,106 @@ def main() -> None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt3.step()
+            if step >= ema_start_3:
+                ema3.update(model)
             running_loss += loss.item()
 
             if step == 1 or step % eval_every_3 == 0 or step == args.rft_steps:
-                val_loss = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=8)
+                val_loss = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=12)
                 denom = 1 if step == 1 else (step % eval_every_3 or eval_every_3)
                 avg_tr = running_loss / denom
                 running_loss = 0.0
                 elapsed = time.perf_counter() - t3
                 print(
-                    f"[stage3-qat] step {step:4d}/{args.rft_steps} | train={avg_tr:.4f} | val={val_loss:.4f} | {elapsed:.1f}s",
+                    f"[stage3-i8qat] step {step:4d}/{args.rft_steps} | train={avg_tr:.4f} | val={val_loss:.4f} | {elapsed:.1f}s",
                     flush=True,
                 )
                 history["stage3_rft_qat"].append(
                     {"step": step, "train_loss": round(avg_tr, 4), "val_loss": round(val_loss, 4), "elapsed_sec": round(elapsed, 1)}
                 )
 
-        history["timings_sec"]["stage3_rft_qat"] = round(time.perf_counter() - t3, 1)
-        history["timings_sec"]["total"] = round(
-            sum(v for k, v in history["timings_sec"].items() if k != "total"), 1
-        )
+        ema3.apply_to(model)
+        ema_val = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=12)
+        print(f"[stage3-i8qat] Post-EMA INT8-QAT val_loss={ema_val:.4f}", flush=True)
 
+        history["timings_sec"]["stage3_rft_qat"] = round(time.perf_counter() - t3, 1)
         set_qat_mode(model, False)
-        fp32_path = os.path.join(args.ckpt_dir, "stage3_fp32.pt")
         torch.save(
-            {"config": cfg.to_dict(), "state_dict": model.state_dict(), "stage": "stage3_rft_qat"},
+            {"config": cfg.to_dict(), "state_dict": model.state_dict(), "stage": "stage3_rft_i8qat"},
             fp32_path,
         )
         fp32_mb = os.path.getsize(fp32_path) / (1024 * 1024)
-
         int8_path = os.path.join(args.ckpt_dir, "micro_agent_int8.pt")
-        int8_mb = save_int8_checkpoint(model, int8_path, extra={"stage": "stage3_rft_qat_int8"})
-
+        int8_mb = save_int8_checkpoint(model, int8_path, extra={"stage": "stage3_rft_i8qat"})
         history["checkpoint_sizes_mb"] = {
             "fp32": round(fp32_mb, 3),
             "int8_packed": round(int8_mb, 3),
             "compression_ratio": round(fp32_mb / max(1e-6, int8_mb), 2),
         }
-
         with open(hist_path, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
+        print(f"[stage3] Saved FP32 ({fp32_mb:.2f} MB) & Packed INT8 ({int8_mb:.2f} MB) in {args.ckpt_dir}", flush=True)
 
-        print(
-            f"\n[DONE] Total training time: {history['timings_sec']['total']:.1f}s | "
-            f"FP32: {fp32_mb:.2f} MB -> Packed INT8: {int8_mb:.2f} MB ({fp32_mb/int8_mb:.2f}x smaller!)",
-            flush=True,
+    # =========================================================================
+    # STAGE 3q4: NATIVE GROUP-32 INT4 (Q4_0) QAT SPECIALIZATION + TAIL EMA
+    # =========================================================================
+    if args.stage in ("all", "3q4"):
+        ckpt3 = torch.load(fp32_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt3["state_dict"])
+        print(f"\n=== STAGE 3q4: Native Group-32 INT4 (Q4_0) QAT Specialization ({args.q4_steps} steps) ===", flush=True)
+        history["stage3_q4_qat"] = []
+        t4 = time.perf_counter()
+        sft_train, sft_val = load_or_gen_sft_pairs(tok, args.cache_dir, seq2, args.seed)
+        set_qat_mode(model, True, bits=4)
+
+        opt4 = HybridMuonAdamW(model, muon_lr=0.005, adam_lr=5e-4, weight_decay=0.01)
+        ema4 = TailEMA(decay=0.92)
+        eval_every_4 = max(25, args.q4_steps // 5)
+        ema_start_4 = int(args.q4_steps * 0.70)
+        rng_q4 = random.Random(args.seed + 71)
+        running_loss = 0.0
+        model.train()
+
+        for step in range(1, args.q4_steps + 1):
+            opt4.set_lr_scale(wsd_lr_scale(step - 1, args.q4_steps, warmup_ratio=0.10, decay_ratio=0.35, min_scale=0.04))
+            x, y = build_padded_batch(sft_train, args.batch_size, tok.pad_id, seq2, rng_q4, device)
+            opt4.zero_grad()
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                _, loss = model(x, y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt4.step()
+            if step >= ema_start_4:
+                ema4.update(model)
+            running_loss += loss.item()
+
+            if step == 1 or step % eval_every_4 == 0 or step == args.q4_steps:
+                val_loss = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=12)
+                denom = 1 if step == 1 else (step % eval_every_4 or eval_every_4)
+                avg_tr = running_loss / denom
+                running_loss = 0.0
+                elapsed = time.perf_counter() - t4
+                print(
+                    f"[stage3-q4qat] step {step:4d}/{args.q4_steps} | train={avg_tr:.4f} | val={val_loss:.4f} | {elapsed:.1f}s",
+                    flush=True,
+                )
+                history["stage3_q4_qat"].append(
+                    {"step": step, "train_loss": round(avg_tr, 4), "val_loss": round(val_loss, 4), "elapsed_sec": round(elapsed, 1)}
+                )
+
+        ema4.apply_to(model)
+        ema_val = eval_sft_loss(model, sft_val, args.batch_size, tok.pad_id, seq2, device, iters=12)
+        print(f"[stage3-q4qat] Post-EMA Q4_0-QAT val_loss={ema_val:.4f}", flush=True)
+        history["timings_sec"]["stage3_q4_qat"] = round(time.perf_counter() - t4, 1)
+        set_qat_mode(model, False)
+        q4_fp32_path = os.path.join(args.ckpt_dir, "stage3_q4_fp32.pt")
+        torch.save(
+            {"config": cfg.to_dict(), "state_dict": model.state_dict(), "stage": "stage3_q4_qat"},
+            q4_fp32_path,
         )
-        print(f"[DONE] Saved history to {hist_path}", flush=True)
+        with open(hist_path, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
+        print(f"[stage3-q4qat] Saved {q4_fp32_path}", flush=True)
 
 
 if __name__ == "__main__":

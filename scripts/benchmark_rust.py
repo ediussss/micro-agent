@@ -195,27 +195,37 @@ def eval_rust_model(name: str, model_path: str, tasks: list) -> Dict[str, Any]:
 
 
 def main() -> None:
-    parity = verify_parity(
-        "checkpoints/micro_agent_i8.magent",
-        "checkpoints/micro_agent_int8.pt",
-        "checkpoints/tokenizer.json",
-    )
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Verify PyTorch<->Rust parity and benchmark .magent models on 82 held-out tasks")
+    parser.add_argument("--i8", type=str, default="checkpoints/micro_agent_i8.magent")
+    parser.add_argument("--q4", type=str, default="checkpoints/micro_agent_q4.magent")
+    parser.add_argument("--pt-int8", type=str, default="checkpoints/micro_agent_int8.pt")
+    parser.add_argument("--tokenizer", type=str, default="checkpoints/tokenizer.json")
+    parser.add_argument("--label", type=str, default="Rust AVX2")
+    parser.add_argument("--out", type=str, default="checkpoints/benchmark_rust_vs_python.json")
+    args = parser.parse_args()
+
+    parity = verify_parity(args.i8, args.pt_int8, args.tokenizer)
     tasks = generate_dataset("eval")
     bin_kb = os.path.getsize(RUST_BIN) / 1024.0
     print(f"[rust-bench] Binary size: {bin_kb:.1f} KB | Evaluating {len(tasks)} held-out tasks...", flush=True)
 
-    r_i8 = eval_rust_model("Rust AVX2 INT8 (.magent)", "checkpoints/micro_agent_i8.magent", tasks)
-    r_q4 = eval_rust_model("Rust AVX2 INT4-Q4_0 (.magent)", "checkpoints/micro_agent_q4.magent", tasks)
+    variants = []
+    if args.i8 and os.path.isfile(args.i8):
+        variants.append(eval_rust_model(f"{args.label} INT8 (.magent)", args.i8, tasks))
+    if args.q4 and os.path.isfile(args.q4):
+        variants.append(eval_rust_model(f"{args.label} INT4-Q4_0 (.magent)", args.q4, tasks))
 
     payload = {
         "rust_binary_kb": round(bin_kb, 1),
         "parity_i8_vs_pytorch": parity,
-        "rust_variants": [r_i8, r_q4],
+        "rust_variants": variants,
     }
-    out_path = "checkpoints/benchmark_rust_vs_python.json"
-    with open(out_path, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
-    print(f"[rust-bench] Saved {out_path}", flush=True)
+    print(f"[rust-bench] Saved {args.out}", flush=True)
 
 
 if __name__ == "__main__":

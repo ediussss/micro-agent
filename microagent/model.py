@@ -1,4 +1,4 @@
-"""MicroAgentLM: Recurrent Depth + Value Residuals + Differentiable Pointer-Copy Head + RoPE + QK-Norm + SwiGLU + GQA + KVCache."""
+"""MicroAgentLM v3 Apex: Recurrent Depth + Canon-A/C + Per-Head Gated GQA + Norm Value Residuals + x0 Skip + ReLU^2 + Pointer-Copy + MTP."""
 
 import math
 from typing import Dict, List, Optional, Tuple
@@ -12,6 +12,7 @@ from .quantize import (
     QATLinear,
     Int8PackedEmbedding,
     fake_quantize_per_channel_int8,
+    fake_quantize_group32_int4,
 )
 
 
@@ -26,6 +27,46 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         norm = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return x * norm * self.weight
+
+
+class CanonLayer(nn.Module):
+    """Causal depthwise 1D convolution with residual (Allen-Zhu NeurIPS 2025 'Magic of Canon Layers').
+
+    Computes canon(h_t) = h_t + sum_{k=0..K-1} w_k * h_{t-(K-1)+k} with exact streaming KVCache support.
+    """
+
+    def __init__(self, dim: int, kernel_size: int = 4):
+        super().__init__()
+        self.dim = dim
+        self.kernel_size = kernel_size
+        self.conv = nn.Conv1d(dim, dim, kernel_size=kernel_size, groups=dim, bias=False)
+        nn.init.normal_(self.conv.weight, mean=0.0, std=0.02)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        hist_cache: Optional[torch.Tensor] = None,
+        pos_offset: int = 0,
+    ) -> torch.Tensor:
+        # x: (B, T, D)
+        B, T, D = x.shape
+        km1 = self.kernel_size - 1
+        if hist_cache is not None:
+            # Write current inputs into history buffer at [pos_offset : pos_offset + T]
+            end = pos_offset + T
+            hist_cache[:, pos_offset:end, :] = x
+            # Build causal window [pos_offset - km1 .. end) with zero left-padding before pos 0
+            start = pos_offset - km1
+            if start < 0:
+                pad_len = -start
+                pad = torch.zeros((B, pad_len, D), device=x.device, dtype=x.dtype)
+                window = torch.cat([pad, hist_cache[:, :end, :]], dim=1)
+            else:
+                window = hist_cache[:, start:end, :]
+            y = self.conv(window.transpose(1, 2)).transpose(1, 2)
+            return x + y
+        xt = F.pad(x.transpose(1, 2), (km1, 0))
+        return x + self.conv(xt).transpose(1, 2)
 
 
 def precompute_rope_freqs(
@@ -52,7 +93,7 @@ def apply_rope(
 
 
 class KVCache:
-    """Per-execution-step KV cache supporting Recurrent Depth, Pointer-Copy, and Static Prefix Reuse."""
+    """Per-execution-step KV, Canon-A/C, and Pointer-Copy cache supporting Static Prefix Reuse."""
 
     def __init__(
         self,
@@ -64,10 +105,12 @@ class KVCache:
         device: torch.device,
         dtype: torch.dtype = torch.float32,
         copy_dim: int = 0,
+        canon_dim: int = 0,
     ):
         self.n_effective_layers = n_effective_layers
         self.max_seq_len = max_seq_len
         self.copy_dim = copy_dim
+        self.canon_dim = canon_dim
         self.seq_len = 0
         self.k_cache: List[torch.Tensor] = [
             torch.zeros((batch_size, n_kv_heads, max_seq_len, head_dim), device=device, dtype=dtype)
@@ -77,6 +120,19 @@ class KVCache:
             torch.zeros((batch_size, n_kv_heads, max_seq_len, head_dim), device=device, dtype=dtype)
             for _ in range(n_effective_layers)
         ]
+        if canon_dim > 0:
+            self.canon_a_cache: Optional[List[torch.Tensor]] = [
+                torch.zeros((batch_size, max_seq_len, canon_dim), device=device, dtype=dtype)
+                for _ in range(n_effective_layers)
+            ]
+            self.canon_c_cache: Optional[List[torch.Tensor]] = [
+                torch.zeros((batch_size, max_seq_len, canon_dim), device=device, dtype=dtype)
+                for _ in range(n_effective_layers)
+            ]
+        else:
+            self.canon_a_cache = None
+            self.canon_c_cache = None
+
         if copy_dim > 0:
             self.copy_k_cache: Optional[torch.Tensor] = torch.zeros(
                 (batch_size, max_seq_len, copy_dim), device=device, dtype=dtype
@@ -125,6 +181,7 @@ class KVCache:
             device=first.device,
             dtype=first.dtype,
             copy_dim=self.copy_dim,
+            canon_dim=self.canon_dim,
         )
         new_cache.seq_len = self.seq_len
         if self.seq_len > 0:
@@ -135,6 +192,14 @@ class KVCache:
                 new_cache.v_cache[i][:, :, : self.seq_len, :].copy_(
                     self.v_cache[i][:, :, : self.seq_len, :]
                 )
+            if self.canon_a_cache is not None and new_cache.canon_a_cache is not None:
+                for i in range(self.n_effective_layers):
+                    new_cache.canon_a_cache[i][:, : self.seq_len, :].copy_(
+                        self.canon_a_cache[i][:, : self.seq_len, :]
+                    )
+                    new_cache.canon_c_cache[i][:, : self.seq_len, :].copy_(
+                        self.canon_c_cache[i][:, : self.seq_len, :]
+                    )
             if self.copy_k_cache is not None and new_cache.copy_k_cache is not None:
                 new_cache.copy_k_cache[:, : self.seq_len, :].copy_(
                     self.copy_k_cache[:, : self.seq_len, :]
@@ -150,13 +215,7 @@ class KVCache:
 
 
 class PointerCopyHead(nn.Module):
-    """Differentiable Pointer-Copy Head (~16.6K params) for zero-shot verbatim copying.
-
-    Combines standard vocabulary probabilities with a content-addressed causal copy attention
-    distribution over prior content tokens (filenames, keys, numbers, tool observations):
-      P_final(w) = (1 - g_t) * P_vocab(w) + g_t * sum_{j <= t, x_j = w} alpha_{t, j}
-    Trained end-to-end with standard next-token cross-entropy; zero extra labels needed.
-    """
+    """Differentiable Pointer-Copy Head for zero-shot verbatim copying of unseen identifiers & numbers."""
 
     def __init__(self, d_model: int, copy_dim: int = 64, special_cutoff: int = 10, norm_eps: float = 1e-6):
         super().__init__()
@@ -177,8 +236,8 @@ class PointerCopyHead(nn.Module):
         kv_cache: Optional[KVCache] = None,
     ) -> torch.Tensor:
         B, T, V = vocab_logits.shape
-        q = self.q_norm(self.q_proj(h))  # (B, T, C)
-        k = self.k_norm(self.k_proj(h))  # (B, T, C)
+        q = self.q_norm(self.q_proj(h))
+        k = self.k_norm(self.k_proj(h))
 
         if kv_cache is not None:
             pos_offset = kv_cache.seq_len
@@ -189,25 +248,22 @@ class PointerCopyHead(nn.Module):
 
         S = all_k.size(1)
         scale = self.log_scale.exp().clamp(max=32.0).to(q.dtype)
-        scores = torch.matmul(q, all_k.transpose(-2, -1)) * (scale / (self.copy_dim ** 0.5))  # (B, T, S)
+        scores = torch.matmul(q, all_k.transpose(-2, -1)) * (scale / (self.copy_dim ** 0.5))
 
-        # Causal mask: query at pos_offset + i attends only to key j <= pos_offset + i
         q_pos = torch.arange(pos_offset, pos_offset + T, device=h.device).unsqueeze(1)
         k_pos = torch.arange(0, S, device=h.device).unsqueeze(0)
-        causal_ok = (k_pos <= q_pos).unsqueeze(0)  # (1, T, S)
+        causal_ok = (k_pos <= q_pos).unsqueeze(0)
 
-        # Content-only mask: never copy special control tokens (<|bos|>, <|obs|>, <|user|>, etc.)
-        content_ok = (all_ids >= self.special_cutoff).unsqueeze(1)  # (B, 1, S)
-        valid_mask = causal_ok & content_ok  # (B, T, S)
-        has_any = valid_mask.any(dim=-1, keepdim=True)  # (B, T, 1)
+        content_ok = (all_ids >= self.special_cutoff).unsqueeze(1)
+        valid_mask = causal_ok & content_ok
+        has_any = valid_mask.any(dim=-1, keepdim=True)
 
-        # Avoid all-(-inf) softmax NaN when no prior content token exists (e.g. position 0 <|bos|>)
         safe_scores = scores.masked_fill(~valid_mask, float("-inf"))
         safe_scores = torch.where(has_any, safe_scores, torch.zeros_like(safe_scores))
-        copy_attn = F.softmax(safe_scores.float(), dim=-1) * has_any.float()  # (B, T, S)
+        copy_attn = F.softmax(safe_scores.float(), dim=-1) * has_any.float()
 
-        p_vocab = F.softmax(vocab_logits.float(), dim=-1)  # (B, T, V)
-        gate = torch.sigmoid(self.gate_proj(h).float()) * has_any.float()  # (B, T, 1)
+        p_vocab = F.softmax(vocab_logits.float(), dim=-1)
+        gate = torch.sigmoid(self.gate_proj(h).float()) * has_any.float()
 
         p_copy = torch.zeros_like(p_vocab)
         target_ids = all_ids.unsqueeze(1).expand(B, T, S)
@@ -218,7 +274,7 @@ class PointerCopyHead(nn.Module):
 
 
 class GQAAttention(nn.Module):
-    """Grouped-Query Attention with QK-Norm, RoPE, Value Residual support, and KVCache."""
+    """Grouped-Query Attention with QK-Norm, RoPE, Per-Head Sigmoid Gate, Value Residual, and KVCache."""
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -228,6 +284,8 @@ class GQAAttention(nn.Module):
         self.n_rep = cfg.n_heads // cfg.n_kv_heads
         self.dropout = cfg.dropout
         self.use_qk_norm = cfg.use_qk_norm
+        self.use_gated_attn = cfg.use_gated_attn
+        self.use_norm_vr = cfg.use_norm_vr
 
         self.wq = QATLinear(cfg.d_model, cfg.n_heads * self.head_dim, bias=False)
         self.wk = QATLinear(cfg.d_model, cfg.n_kv_heads * self.head_dim, bias=False)
@@ -237,6 +295,11 @@ class GQAAttention(nn.Module):
         if self.use_qk_norm:
             self.q_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
             self.k_norm = RMSNorm(self.head_dim, eps=cfg.norm_eps)
+        if self.use_gated_attn:
+            self.w_attn_gate = nn.Linear(cfg.d_model, cfg.n_heads, bias=False)
+            nn.init.zeros_(self.w_attn_gate.weight)
+        else:
+            self.w_attn_gate = None
 
     def forward(
         self,
@@ -245,7 +308,7 @@ class GQAAttention(nn.Module):
         sin: torch.Tensor,
         exec_step: int,
         v0: Optional[torch.Tensor] = None,
-        val_alpha: Optional[torch.Tensor] = None,
+        vr_params=None,
         kv_cache: Optional[KVCache] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
@@ -262,8 +325,13 @@ class GQAAttention(nn.Module):
         k = apply_rope(k, cos, sin)
 
         raw_v = v
-        if v0 is not None and val_alpha is not None:
-            v = (1.0 - val_alpha) * v + val_alpha * v0
+        if v0 is not None and vr_params is not None:
+            if self.use_norm_vr:
+                a1, a2, sc = vr_params
+                denom = torch.sqrt(a1 * a1 + a2 * a2 + 1e-8)
+                v = sc * (a1 * v + a2 * v0) / denom
+            else:
+                v = (1.0 - vr_params) * v + vr_params * v0
 
         pos_offset = 0
         if kv_cache is not None:
@@ -295,6 +363,11 @@ class GQAAttention(nn.Module):
                 q, k_exp, v_exp, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
             )
 
+        if self.w_attn_gate is not None:
+            # Qiu et al. (NeurIPS 2025 Best Paper) / IMU-1 per-head sigmoid SDPA output gate
+            g = 2.0 * torch.sigmoid(self.w_attn_gate(x)).transpose(1, 2).unsqueeze(-1)
+            y = y * g
+
         y = y.transpose(1, 2).contiguous().view(B, T, self.n_heads * self.head_dim)
         return self.wo(y), raw_v
 
@@ -313,15 +386,31 @@ class SwiGLU(nn.Module):
         return self.drop(self.w_down(F.silu(self.w_gate(x)) * self.w_up(x)))
 
 
-class TransformerBlock(nn.Module):
-    """Pre-Norm Transformer block with GQAAttention + SwiGLU."""
+class ReLU2FFN(nn.Module):
+    """Sparse ReLU^2 Feed-Forward Network: down(relu(up(x))^2) — 2 matrices, ~70-85% natural exact zeros!"""
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
+        self.w_up = QATLinear(cfg.d_model, cfg.d_ff, bias=False)
+        self.w_down = QATLinear(cfg.d_ff, cfg.d_model, bias=False)
+        self.drop = nn.Dropout(cfg.dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.drop(self.w_down(F.relu(self.w_up(x)).square()))
+
+
+class TransformerBlock(nn.Module):
+    """Pre-Norm Transformer block with optional Canon-A/C, Depth Norm Scale, Gated GQA, and ReLU^2 or SwiGLU."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.use_depth_norm_scale = cfg.use_depth_norm_scale
         self.norm1 = RMSNorm(cfg.d_model, eps=cfg.norm_eps)
+        self.canon_a = CanonLayer(cfg.d_model, cfg.canon_kernel) if cfg.use_canon else None
         self.attn = GQAAttention(cfg)
         self.norm2 = RMSNorm(cfg.d_model, eps=cfg.norm_eps)
-        self.ffn = SwiGLU(cfg)
+        self.canon_c = CanonLayer(cfg.d_model, cfg.canon_kernel) if cfg.use_canon else None
+        self.ffn: nn.Module = ReLU2FFN(cfg) if cfg.ffn_type == "relu2" else SwiGLU(cfg)
 
     def forward(
         self,
@@ -330,30 +419,46 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         exec_step: int,
         v0: Optional[torch.Tensor] = None,
-        val_alpha: Optional[torch.Tensor] = None,
+        vr_params=None,
         kv_cache: Optional[KVCache] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        pos_offset = kv_cache.seq_len if kv_cache is not None else 0
+        h1 = self.norm1(x)
+        if self.use_depth_norm_scale:
+            h1 = h1 * (1.0 / math.sqrt(exec_step + 1))
+        if self.canon_a is not None:
+            ca_buf = kv_cache.canon_a_cache[exec_step] if (kv_cache is not None and kv_cache.canon_a_cache is not None) else None
+            h1 = self.canon_a(h1, hist_cache=ca_buf, pos_offset=pos_offset)
+
         h, raw_v = self.attn(
-            self.norm1(x),
+            h1,
             cos,
             sin,
             exec_step=exec_step,
             v0=v0,
-            val_alpha=val_alpha,
+            vr_params=vr_params,
             kv_cache=kv_cache,
         )
         x = x + h
-        x = x + self.ffn(self.norm2(x))
+
+        h2 = self.norm2(x)
+        if self.use_depth_norm_scale:
+            h2 = h2 * (1.0 / math.sqrt(exec_step + 1))
+        if self.canon_c is not None:
+            cc_buf = kv_cache.canon_c_cache[exec_step] if (kv_cache is not None and kv_cache.canon_c_cache is not None) else None
+            h2 = self.canon_c(h2, hist_cache=cc_buf, pos_offset=pos_offset)
+        x = x + self.ffn(h2)
         return x, raw_v
 
 
 class MicroAgentLM(nn.Module):
-    """Ultra-optimized Recurrent-Depth + Pointer-Copy Language Model for Small AI Agents."""
+    """Ultra-optimized Recurrent-Depth + Canon + Gated GQA + ReLU^2 + Pointer-Copy Agent Language Model."""
 
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
         self.qat_enabled: bool = config.use_qat
+        self.qat_bits: int = 8
 
         self.tok_emb = nn.Embedding(config.vocab_size, config.d_model)
         self.prelude = nn.ModuleList(
@@ -369,11 +474,30 @@ class MicroAgentLM(nn.Module):
         self.loop_step_emb = nn.Parameter(torch.zeros(config.n_loops, config.d_model))
 
         if config.use_value_residual:
-            self.val_lambdas = nn.Parameter(
-                torch.full((config.n_effective_layers,), -1.5)
-            )
+            if config.use_norm_vr:
+                self.vr_a1 = nn.Parameter(torch.ones(config.n_effective_layers))
+                self.vr_a2 = nn.Parameter(torch.zeros(config.n_effective_layers))
+                self.vr_sc = nn.Parameter(torch.ones(config.n_effective_layers))
+                self.val_lambdas = None
+            else:
+                self.val_lambdas = nn.Parameter(
+                    torch.full((config.n_effective_layers,), -1.5)
+                )
+                self.vr_a1 = None
+                self.vr_a2 = None
+                self.vr_sc = None
         else:
             self.val_lambdas = None
+            self.vr_a1 = None
+            self.vr_a2 = None
+            self.vr_sc = None
+
+        if config.use_x0_skip:
+            self.xr_lambdas = nn.Parameter(torch.ones(config.n_effective_layers))
+            self.x0_lambdas = nn.Parameter(torch.zeros(config.n_effective_layers))
+        else:
+            self.xr_lambdas = None
+            self.x0_lambdas = None
 
         self.norm_f = RMSNorm(config.d_model, eps=config.norm_eps)
         if not config.tie_weights:
@@ -391,6 +515,14 @@ class MicroAgentLM(nn.Module):
         else:
             self.pointer_copy = None
 
+        if config.use_mtp:
+            # Lightweight t+2 auxiliary prediction head (training-only boost; zero inference cost!)
+            self.mtp_proj = nn.Linear(config.d_model, config.d_model, bias=False)
+            self.mtp_norm = RMSNorm(config.d_model, eps=config.norm_eps)
+        else:
+            self.mtp_proj = None
+            self.mtp_norm = None
+
         cos, sin = precompute_rope_freqs(
             config.head_dim, config.max_seq_len, theta=config.rope_theta
         )
@@ -404,6 +536,9 @@ class MicroAgentLM(nn.Module):
         residual_scale = (2.0 * self.config.n_effective_layers) ** -0.5
         for name, mod in self.named_modules():
             if isinstance(mod, nn.Linear):
+                if name.endswith("w_attn_gate"):
+                    nn.init.zeros_(mod.weight)
+                    continue
                 s = std * residual_scale if (name.endswith("wo") or name.endswith("w_down")) else std
                 nn.init.normal_(mod.weight, mean=0.0, std=s)
                 if mod.bias is not None:
@@ -427,14 +562,21 @@ class MicroAgentLM(nn.Module):
             device=dev,
             dtype=dtype,
             copy_dim=self.config.copy_dim if self.pointer_copy is not None else 0,
+            canon_dim=self.config.d_model if self.config.use_canon else 0,
         )
+
+    def _quant_emb_weight(self) -> torch.Tensor:
+        if not self.qat_enabled:
+            return self.tok_emb.weight
+        if self.qat_bits == 4:
+            return fake_quantize_group32_int4(self.tok_emb.weight)
+        return fake_quantize_per_channel_int8(self.tok_emb.weight)
 
     def _embed_tokens(self, idx: torch.Tensor) -> torch.Tensor:
         if isinstance(self.tok_emb, Int8PackedEmbedding):
             return self.tok_emb(idx)
         if self.qat_enabled:
-            w = fake_quantize_per_channel_int8(self.tok_emb.weight)
-            return F.embedding(idx, w)
+            return F.embedding(idx, self._quant_emb_weight())
         return self.tok_emb(idx)
 
     def _project_logits(self, h: torch.Tensor) -> torch.Tensor:
@@ -443,12 +585,7 @@ class MicroAgentLM(nn.Module):
         if isinstance(self.tok_emb, Int8PackedEmbedding):
             w = self.tok_emb.dequantized_weight(dtype=h.dtype)
             return F.linear(h, w)
-        w = (
-            fake_quantize_per_channel_int8(self.tok_emb.weight)
-            if self.qat_enabled
-            else self.tok_emb.weight
-        )
-        return F.linear(h, w)
+        return F.linear(h, self._quant_emb_weight())
 
     def forward(
         self,
@@ -467,22 +604,28 @@ class MicroAgentLM(nn.Module):
         cos = self.rope_cos[pos_offset:end_pos]
         sin = self.rope_sin[pos_offset:end_pos]
 
-        x = self._embed_tokens(idx)
+        x0 = self._embed_tokens(idx)
+        x = x0
         v0: Optional[torch.Tensor] = None
         exec_step = 0
 
         def run_block(block: TransformerBlock, cur_x: torch.Tensor) -> torch.Tensor:
             nonlocal v0, exec_step
-            val_alpha = None
-            if self.val_lambdas is not None and exec_step > 0 and v0 is not None:
-                val_alpha = torch.sigmoid(self.val_lambdas[exec_step])
+            if self.xr_lambdas is not None and self.x0_lambdas is not None:
+                cur_x = self.xr_lambdas[exec_step] * cur_x + self.x0_lambdas[exec_step] * x0
+            vr_params = None
+            if exec_step > 0 and v0 is not None:
+                if self.vr_a1 is not None:
+                    vr_params = (self.vr_a1[exec_step], self.vr_a2[exec_step], self.vr_sc[exec_step])
+                elif self.val_lambdas is not None:
+                    vr_params = torch.sigmoid(self.val_lambdas[exec_step])
             out_x, raw_v = block(
                 cur_x,
                 cos,
                 sin,
                 exec_step=exec_step,
                 v0=v0 if exec_step > 0 else None,
-                val_alpha=val_alpha,
+                vr_params=vr_params,
                 kv_cache=kv_cache,
             )
             if exec_step == 0:
@@ -515,7 +658,6 @@ class MicroAgentLM(nn.Module):
         loss = None
         if targets is not None:
             if self.pointer_copy is not None:
-                # logits are already normalized log-probabilities from PointerCopyHead
                 loss = F.nll_loss(
                     logits.reshape(-1, logits.size(-1)),
                     targets.reshape(-1),
@@ -528,10 +670,34 @@ class MicroAgentLM(nn.Module):
                     ignore_index=-100,
                 )
 
+            if self.training:
+                if self.config.use_z_loss:
+                    valid = targets != -100
+                    if valid.any():
+                        lse = torch.logsumexp(vocab_logits[valid].float(), dim=-1)
+                        loss = loss + 1e-4 * lse.pow(2).mean()
+                if self.mtp_proj is not None and self.mtp_norm is not None and T > 2:
+                    h_mtp = self.mtp_norm(h[:, :-1, :] + self.mtp_proj(h[:, :-1, :]))
+                    mtp_logits = self._project_logits(h_mtp)
+                    mtp_targets = targets[:, 1:]
+                    if (mtp_targets != -100).any():
+                        mtp_loss = F.cross_entropy(
+                            mtp_logits.reshape(-1, mtp_logits.size(-1)),
+                            mtp_targets.reshape(-1),
+                            ignore_index=-100,
+                        )
+                        loss = loss + 0.20 * mtp_loss
+
         return logits, loss
 
     def count_parameters(self) -> Dict[str, int]:
-        unique_total = sum(p.numel() for p in self.parameters())
+        # Exclude training-only MTP head from inference parameter stats
+        mtp_params = (
+            (sum(p.numel() for p in self.mtp_proj.parameters()) + sum(p.numel() for p in self.mtp_norm.parameters()))
+            if self.mtp_proj is not None and self.mtp_norm is not None
+            else 0
+        )
+        unique_total = sum(p.numel() for p in self.parameters()) - mtp_params
         emb_params = sum(p.numel() for p in self.tok_emb.parameters())
         recurrent_params = sum(p.numel() for p in self.recurrent.parameters())
         copy_params = (
@@ -546,6 +712,7 @@ class MicroAgentLM(nn.Module):
             "embedding_params": emb_params,
             "recurrent_core_params": recurrent_params,
             "pointer_copy_params": copy_params,
+            "mtp_train_only_params": mtp_params,
             "unique_layers": self.config.n_unique_layers,
             "effective_layers": self.config.n_effective_layers,
         }
