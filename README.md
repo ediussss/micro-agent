@@ -1,0 +1,49 @@
+# `micro-agent`: Ultra-Optimized From-Scratch Small AI Agent
+
+A **fast, smart, and tiny** multi-tool AI agent built completely from scratch in PyTorch—packing **10 effective Transformer layers** of reasoning depth and a **Differentiable Pointer-Copy Head** into **~1.40M unique parameters (~1.4 MB INT8)** trained end-to-end on CPU, with GPU-ready scaling presets (`11.8M` and `37.8M`) in the exact same codebase.
+
+## Key Optimizations
+- **Recurrent Depth (`1 + 4×2 + 1`)**: 6 unique Transformer blocks looped into **10 effective reasoning layers** (36% smaller weights than a dense 10-layer model), with learned per-loop step conditioning and dedicated per-execution-step KV-cache slots.
+- **Value Residual Connections**: Layer-0 `V` projections skip-connect into every deeper layer via learned sigmoid gates—preserving exact numbers, filenames, and keys for just 10 extra scalar parameters.
+- **Differentiable Pointer-Copy Head (`+16.6K` params)**: Content-addressed copy attention gate ($P_{\text{final}} = (1-g_t)P_{\text{vocab}} + g_t P_{\text{copy}}$) that copies arbitrary unseen filenames, memory keys, numbers, and `<|obs|>` tool outputs verbatim without being bottlenecked by a 128-dim embedding table.
+- **Modern Micro-Core**: RoPE, RMSNorm, QK-Norm, SwiGLU, Grouped-Query Attention (GQA), tied token embeddings, and fused `scaled_dot_product_attention`.
+- **Custom Byte-Level BPE (`1,536` vocab)**: Pure-Python lossless BPE with **single-digit splitting** (`0–9` never merged) and dedicated single-token agent primitives (`<|think|>`, `<|call|>`, `<|end_call|>`, `<|obs|>`, `<|ans|>`).
+- **Compressed Symbolic Thoughts**: Ultra-short plans (`files->calc->mem`, ~4–6 tokens instead of 25–30) cutting latency and context bloat by ~3×.
+- **Hybrid Muon + AdamW Optimizer**: Newton-Schulz orthogonalized momentum on 2D hidden matrices + AdamW on embeddings/norms/gates for faster convergence.
+- **3-Stage Training Curriculum**:
+  1. **Mini Pretrain**: Clean English (TinyStories slice) + Python standard library code.
+  2. **Compositional Agent SFT**: Real-tool-grounded single-tool, 2–3 step multi-tool chain, error-recovery, and direct no-tool trajectories with strict loss masking (`-100` on `<|sys|>`, `<|user|>`, `<|obs|>`).
+  3. **Verifier-Guided RFT + STE INT8 QAT**: Live rollouts against sandboxed tools, collecting verified winners + failure-driven repairs while training directly on the per-channel INT8 grid.
+- **Fast Sandboxed Runtime**: Static system-prompt KV prefix caching, incremental multi-turn KV-cache, FSM constrained decoding with tool-prefix trie & batched forced-token fast-forwarding, and ~1.5 MB packed INT8 export.
+
+## Quick Start
+
+```bash
+# 1. Run unit tests (BPE, Recurrent-Depth KVCache parity, Muon, QAT/INT8, sandbox, FSM)
+python3 tests/test_core.py
+
+# 2. Train custom Byte-Level BPE tokenizer
+python3 scripts/train_tokenizer.py --preset cpu-micro
+
+# 3. Run full 3-stage training (Pretrain -> Agent SFT -> Verifier RFT + INT8 QAT)
+python3 scripts/train_all.py --preset cpu-micro
+
+# 4. Run held-out benchmark & ablation suite (7 categories, SFT vs RFT, FSM, FP32 vs INT8)
+python3 scripts/benchmark.py
+
+# 5. Chat interactively with the ~1.5 MB INT8 micro-agent
+python3 scripts/chat.py --checkpoint checkpoints/micro_agent_int8.pt --workspace workspace_sample
+```
+
+## Scaling Up on GPU
+The exact same scripts automatically enable `bfloat16` AMP on CUDA:
+
+```bash
+# ~11.8M unique params (16 effective layers, 4k vocab, 1024 ctx) — single T4 / RTX
+python3 scripts/train_tokenizer.py --preset gpu-small
+python3 scripts/train_all.py --preset gpu-small --device cuda --pretrain-steps 4000 --sft-steps 3000 --rft-steps 1000 --batch-size 64
+
+# ~37.8M unique params (20 effective layers, 8k vocab, 2048 ctx) — single A10 / A100
+python3 scripts/train_tokenizer.py --preset gpu-medium
+python3 scripts/train_all.py --preset gpu-medium --device cuda --pretrain-steps 10000 --sft-steps 5000 --rft-steps 1500 --batch-size 64
+```

@@ -1,0 +1,3 @@
+Q3 marketing budget: 42000
+Q3 cloud hosting budget: 18500
+Status: approved

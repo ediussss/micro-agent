@@ -1,0 +1,4 @@
+Engineering headcount: 14
+Design headcount: 4
+Lead engineer: Elena
+Office city: Seattle
