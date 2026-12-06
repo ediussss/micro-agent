@@ -31,8 +31,18 @@ python3 scripts/train_all.py --preset cpu-micro
 # 4. Run held-out benchmark & ablation suite (7 categories, SFT vs RFT, FSM, FP32 vs INT8)
 python3 scripts/benchmark.py
 
-# 5. Chat interactively with the ~1.5 MB INT8 micro-agent
+# 5. Chat interactively in Python
 python3 scripts/chat.py --checkpoint checkpoints/micro_agent_int8.pt --workspace workspace_sample
+
+# 6. Export to self-contained .magent binary (1.38 MB INT8 & 0.77 MB INT4 Q4_0) and build Pure Rust AVX2 runtime
+python3 scripts/export_magent.py
+RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path rust/Cargo.toml
+
+# 7. Chat at ~1,400-1,800 tok/s (~5 MB RAM, ~2 ms boot, 574 KB binary!)
+./rust/target/release/microagent chat --model checkpoints/micro_agent_i8.magent --workspace workspace_sample
+
+# 8. Verify PyTorch<->Rust parity and benchmark Rust INT8 / INT4 vs PyTorch
+python3 scripts/benchmark_rust.py
 ```
 
 ## Scaling Up on GPU

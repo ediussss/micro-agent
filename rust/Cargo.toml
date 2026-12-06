@@ -1,0 +1,14 @@
+[package]
+name = "microagent"
+version = "0.2.0"
+edition = "2021"
+description = "Zero-dependency AVX2/FMA Rust inference runtime for MicroAgentLM"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
