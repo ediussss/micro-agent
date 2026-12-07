@@ -106,11 +106,15 @@ class KVCache:
         dtype: torch.dtype = torch.float32,
         copy_dim: int = 0,
         canon_dim: int = 0,
+        engram_layers: int = 0,
+        engram_dim: int = 0,
     ):
         self.n_effective_layers = n_effective_layers
         self.max_seq_len = max_seq_len
         self.copy_dim = copy_dim
         self.canon_dim = canon_dim
+        self.engram_layers = engram_layers
+        self.engram_dim = engram_dim
         self.seq_len = 0
         self.k_cache: List[torch.Tensor] = [
             torch.zeros((batch_size, n_kv_heads, max_seq_len, head_dim), device=device, dtype=dtype)
@@ -132,6 +136,18 @@ class KVCache:
         else:
             self.canon_a_cache = None
             self.canon_c_cache = None
+
+        if engram_layers > 0 and engram_dim > 0:
+            self.engram_canon_cache: Optional[List[torch.Tensor]] = [
+                torch.zeros((batch_size, max_seq_len, engram_dim), device=device, dtype=dtype)
+                for _ in range(engram_layers)
+            ]
+            self.engram_token_cache: Optional[torch.Tensor] = torch.zeros(
+                (batch_size, max_seq_len), device=device, dtype=torch.long
+            )
+        else:
+            self.engram_canon_cache = None
+            self.engram_token_cache = None
 
         if copy_dim > 0:
             self.copy_k_cache: Optional[torch.Tensor] = torch.zeros(
@@ -167,6 +183,13 @@ class KVCache:
         self.token_id_cache[:, self.seq_len : end] = token_ids
         return self.copy_k_cache[:, :end, :], self.token_id_cache[:, :end]
 
+    def update_engram_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
+        t_new = token_ids.size(1)
+        end = self.seq_len + t_new
+        assert self.engram_token_cache is not None
+        self.engram_token_cache[:, self.seq_len : end] = token_ids
+        return self.engram_token_cache[:, :end]
+
     def advance(self, n_tokens: int) -> None:
         self.seq_len += n_tokens
 
@@ -182,6 +205,8 @@ class KVCache:
             dtype=first.dtype,
             copy_dim=self.copy_dim,
             canon_dim=self.canon_dim,
+            engram_layers=self.engram_layers,
+            engram_dim=self.engram_dim,
         )
         new_cache.seq_len = self.seq_len
         if self.seq_len > 0:
@@ -200,6 +225,15 @@ class KVCache:
                     new_cache.canon_c_cache[i][:, : self.seq_len, :].copy_(
                         self.canon_c_cache[i][:, : self.seq_len, :]
                     )
+            if self.engram_canon_cache is not None and new_cache.engram_canon_cache is not None:
+                for i in range(self.engram_layers):
+                    new_cache.engram_canon_cache[i][:, : self.seq_len, :].copy_(
+                        self.engram_canon_cache[i][:, : self.seq_len, :]
+                    )
+            if self.engram_token_cache is not None and new_cache.engram_token_cache is not None:
+                new_cache.engram_token_cache[:, : self.seq_len].copy_(
+                    self.engram_token_cache[:, : self.seq_len]
+                )
             if self.copy_k_cache is not None and new_cache.copy_k_cache is not None:
                 new_cache.copy_k_cache[:, : self.seq_len, :].copy_(
                     self.copy_k_cache[:, : self.seq_len, :]
@@ -310,6 +344,7 @@ class GQAAttention(nn.Module):
         v0: Optional[torch.Tensor] = None,
         vr_params=None,
         kv_cache: Optional[KVCache] = None,
+        local_window: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
 
@@ -346,7 +381,21 @@ class GQAAttention(nn.Module):
 
         drop_p = self.dropout if self.training else 0.0
 
-        if pos_offset == 0:
+        if local_window > 0:
+            total_k = pos_offset + T
+            if T == 1:
+                start_k = max(0, total_k - local_window)
+                y = F.scaled_dot_product_attention(
+                    q, k_exp[:, :, start_k:, :], v_exp[:, :, start_k:, :], dropout_p=0.0, is_causal=False
+                )
+            else:
+                q_pos = torch.arange(pos_offset, total_k, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(0, total_k, device=x.device).unsqueeze(0)
+                attn_mask = (k_pos <= q_pos) & (k_pos >= (q_pos - local_window + 1))
+                y = F.scaled_dot_product_attention(
+                    q, k_exp, v_exp, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False
+                )
+        elif pos_offset == 0:
             y = F.scaled_dot_product_attention(
                 q, k_exp, v_exp, dropout_p=drop_p, is_causal=(T > 1)
             )
@@ -399,8 +448,199 @@ class ReLU2FFN(nn.Module):
         return self.drop(self.w_down(F.relu(self.w_up(x)).square()))
 
 
+class DeepSeekMoEFFN(nn.Module):
+    """Fine-Grained ReLU^2 DeepSeekMoE: 1 Shared Expert + E Routed Experts (Top-K active, aux-loss-free balancing).
+
+    With d_shared=256 and Top-2 x d_expert=192, active width per token is 640 (identical active FLOPs to dense v5!)
+    while expanding FFN parameter capacity by 4.0x (E=12) and isolating domain skills across experts.
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.d_model = cfg.d_model
+        self.n_experts = cfg.n_routed_experts
+        self.top_k = cfg.n_active_experts
+        self.d_shared = cfg.d_shared_ff
+        self.d_expert = cfg.d_expert_ff
+
+        self.shared_up = QATLinear(cfg.d_model, cfg.d_shared_ff, bias=False)
+        self.shared_down = QATLinear(cfg.d_shared_ff, cfg.d_model, bias=False)
+        self.w_router = nn.Linear(cfg.d_model, cfg.n_routed_experts, bias=False)
+        self.experts_up = nn.ModuleList(
+            [QATLinear(cfg.d_model, cfg.d_expert_ff, bias=False) for _ in range(cfg.n_routed_experts)]
+        )
+        self.experts_down = nn.ModuleList(
+            [QATLinear(cfg.d_expert_ff, cfg.d_model, bias=False) for _ in range(cfg.n_routed_experts)]
+        )
+        # DeepSeek-V3 auxiliary-loss-free load-balancing bias (updated via no_grad sign step, exported to MAGENT03!)
+        self.register_buffer("expert_bias", torch.zeros(cfg.n_routed_experts, dtype=torch.float32))
+        self.drop = nn.Dropout(cfg.dropout)
+        self._accum_counts = torch.zeros(cfg.n_routed_experts, dtype=torch.float64)
+        self._accum_tokens: int = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        out = self.shared_down(F.relu(self.shared_up(x)).square())
+
+        flat_x = x.reshape(-1, D)
+        N = flat_x.size(0)
+        raw_logits = self.w_router(flat_x).float()
+        raw_scores = torch.sigmoid(raw_logits)
+        sel_scores = raw_scores + self.expert_bias.unsqueeze(0)
+        _, top_idx = torch.topk(sel_scores, k=self.top_k, dim=-1)  # (N, K)
+        top_w = raw_scores.gather(1, top_idx)
+        top_w = (top_w / (top_w.sum(dim=-1, keepdim=True) + 1e-8)).to(x.dtype)
+
+        if self.training:
+            with torch.no_grad():
+                bc = torch.bincount(top_idx.reshape(-1).detach().cpu(), minlength=self.n_experts).double()
+                self._accum_counts += bc
+                self._accum_tokens += N * self.top_k
+
+        routed_out = torch.zeros_like(flat_x)
+        # Single-pass token-grouped sparse dispatch: each expert runs ONCE over all tokens routed to it!
+        flat_e = top_idx.reshape(-1)  # (N * K,)
+        flat_w = top_w.reshape(-1, 1)  # (N * K, 1)
+        flat_tok = torch.arange(N, device=flat_x.device).repeat_interleave(self.top_k)
+        for e in range(self.n_experts):
+            mask = flat_e == e
+            if not mask.any():
+                continue
+            tok_pos = flat_tok[mask]
+            xe = flat_x.index_select(0, tok_pos)
+            ye = self.experts_down[e](F.relu(self.experts_up[e](xe)).square())
+            routed_out.index_add_(0, tok_pos, ye * flat_w[mask])
+
+        return self.drop(out + routed_out.view(B, T, D))
+
+    @torch.no_grad()
+    def update_expert_bias(self, gamma: float = 0.002) -> Dict[str, float]:
+        """DeepSeek-V3 aux-loss-free load balance step (nudge overused experts down, underused up)."""
+        if self._accum_tokens <= 0:
+            return {"min_ratio": 1.0, "max_ratio": 1.0}
+        target = self._accum_tokens / float(self.n_experts)
+        ratios = self._accum_counts / max(target, 1.0)
+        err = (target - self._accum_counts).sign().to(self.expert_bias.device, dtype=self.expert_bias.dtype)
+        self.expert_bias.add_(err, alpha=gamma).clamp_(-0.5, 0.5)
+        stat = {"min_ratio": float(ratios.min().item()), "max_ratio": float(ratios.max().item())}
+        self._accum_counts.zero_()
+        self._accum_tokens = 0
+        return stat
+
+
+# Deterministic 31-bit-safe odd primes shared BIT-FOR-BIT with Rust (zero int64/u64 overflow for canon_id < 65536!)
+ENGRAM_HASH_M0 = (
+    2654435761, 1597334677, 2246822519, 3266489917,
+    1103515245, 1664525131, 2147483629, 1846887523,
+    1327217885, 2038074743, 1794246731, 2097152011,
+    1402946737, 1938475621, 1618033989, 2113929221,
+)
+ENGRAM_HASH_M1 = (
+    1914728197, 2131131137, 1456789123, 1739284751,
+    2019283747, 1298374651, 1876543219, 1538291047,
+    2089172639, 1647382913, 1987654321, 1423567891,
+    1765432109, 2109876543, 1357924681, 1891234567,
+)
+ENGRAM_HASH_M2 = (
+    1234567891, 1982736451, 1654321097, 2048192837,
+    1777777779, 1398765431, 2123456789, 1512345679,
+    1834567891, 1476543217, 2065432109, 1698765433,
+    1954321097, 1312345673, 1789012349, 2001234569,
+)
+ENGRAM_HASH_C0 = (
+    1013904223, 1442695041, 1680712349, 1966134567,
+    1258291721, 1548586319, 1824261409, 2038072819,
+    1122334457, 1399999997, 1611111113, 1888888881,
+    1299709123, 1500450271, 1733333339, 1999999973,
+)
+
+
+class EngramMemoryLayer(nn.Module):
+    """DeepSeek Engram (arXiv:2601.07372) O(1) Conditional N-Gram Memory with Context-Aware Gated Fusion.
+
+    Hashes trailing canonical 2-grams and 3-grams via K independent XOR/prime heads into INT8-quantizable
+    static lookup tables, fuses retrieved memory with RMSNorm context gating + causal Canon-1D residual.
+    """
+
+    def __init__(self, cfg: ModelConfig, slot_idx: int):
+        super().__init__()
+        self.slot_idx = slot_idx
+        self.buckets = cfg.engram_buckets
+        self.n_heads = cfg.engram_heads  # per n-gram order (2 orders -> 2 * n_heads total)
+        self.head_dim = cfg.engram_dim
+        self.total_dim = 2 * cfg.engram_heads * cfg.engram_dim
+        assert self.total_dim == cfg.d_model, f"Engram 2*heads*dim ({self.total_dim}) must equal d_model ({cfg.d_model})"
+        self.d_model = cfg.d_model
+        self.inv_sqrt_d = 1.0 / math.sqrt(cfg.d_model)
+        self.qat_enabled: bool = cfg.use_qat
+
+        self.tables = nn.ModuleList(
+            [nn.Embedding(cfg.engram_buckets, cfg.engram_dim) for _ in range(2 * cfg.engram_heads)]
+        )
+        self.w_k = QATLinear(cfg.d_model, cfg.d_model, bias=False)
+        self.w_v = QATLinear(cfg.d_model, cfg.d_model, bias=False)
+        self.q_norm = RMSNorm(cfg.d_model, eps=cfg.norm_eps)
+        self.k_norm = RMSNorm(cfg.d_model, eps=cfg.norm_eps)
+        self.canon = CanonLayer(cfg.d_model, kernel_size=cfg.canon_kernel)
+        self._last_gate_mean: float = 0.5
+
+    def _lookup_table(self, table_idx: int, bucket_ids: torch.Tensor) -> torch.Tensor:
+        w = self.tables[table_idx].weight
+        if self.qat_enabled:
+            w = fake_quantize_per_channel_int8(w)
+        return F.embedding(bucket_ids, w)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        all_canon_ids: torch.Tensor,
+        pos_offset: int,
+        canon_hist: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        # h: (B, T, D), all_canon_ids: (B, pos_offset + T)
+        B, T, _ = h.shape
+        device = h.device
+        pos = torch.arange(pos_offset, pos_offset + T, device=device)
+
+        c0 = all_canon_ids[:, pos]
+        p1 = (pos - 1).clamp(min=0)
+        c1 = torch.where((pos >= 1).unsqueeze(0), all_canon_ids[:, p1], torch.zeros_like(c0))
+        p2 = (pos - 2).clamp(min=0)
+        c2 = torch.where((pos >= 2).unsqueeze(0), all_canon_ids[:, p2], torch.zeros_like(c0))
+
+        chunks: List[torch.Tensor] = []
+        base_s = (self.slot_idx * 8) % 16
+        P = self.buckets
+        # Order 0: 2-grams (h = 0..n_heads-1)
+        for hi in range(self.n_heads):
+            s = base_s + hi
+            b_idx = ((c1 * ENGRAM_HASH_M1[s]) ^ (c0 * ENGRAM_HASH_M0[s]) ^ ENGRAM_HASH_C0[s]) % P
+            chunks.append(self._lookup_table(hi, b_idx))
+        # Order 1: 3-grams (h = 0..n_heads-1)
+        for hi in range(self.n_heads):
+            s = base_s + 4 + hi
+            b_idx = (
+                (c2 * ENGRAM_HASH_M2[s]) ^ (c1 * ENGRAM_HASH_M1[s]) ^ (c0 * ENGRAM_HASH_M0[s]) ^ ENGRAM_HASH_C0[s]
+            ) % P
+            chunks.append(self._lookup_table(self.n_heads + hi, b_idx))
+
+        e_t = torch.cat(chunks, dim=-1).to(h.dtype)  # (B, T, D)
+        k_e = self.w_k(e_t)
+        v_e = self.w_v(e_t)
+
+        qn = self.q_norm(h)
+        kn = self.k_norm(k_e)
+        gate_logit = (qn * kn).sum(dim=-1, keepdim=True) * self.inv_sqrt_d
+        alpha = torch.sigmoid(gate_logit.float()).to(h.dtype)
+        self._last_gate_mean = float(alpha.detach().mean().item())
+
+        g_t = alpha * v_e
+        out_t = self.canon(g_t, hist_cache=canon_hist, pos_offset=pos_offset)
+        return h + out_t
+
+
 class TransformerBlock(nn.Module):
-    """Pre-Norm Transformer block with optional Canon-A/C, Depth Norm Scale, Gated GQA, and ReLU^2 or SwiGLU."""
+    """Pre-Norm Transformer block with Canon-A/C, Depth Norm Scale, Gated GQA, and ReLU^2 / DeepSeekMoE / SwiGLU."""
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -410,7 +650,12 @@ class TransformerBlock(nn.Module):
         self.attn = GQAAttention(cfg)
         self.norm2 = RMSNorm(cfg.d_model, eps=cfg.norm_eps)
         self.canon_c = CanonLayer(cfg.d_model, cfg.canon_kernel) if cfg.use_canon else None
-        self.ffn: nn.Module = ReLU2FFN(cfg) if cfg.ffn_type == "relu2" else SwiGLU(cfg)
+        if cfg.use_moe:
+            self.ffn: nn.Module = DeepSeekMoEFFN(cfg)
+        elif cfg.ffn_type == "relu2":
+            self.ffn = ReLU2FFN(cfg)
+        else:
+            self.ffn = SwiGLU(cfg)
 
     def forward(
         self,
@@ -421,6 +666,7 @@ class TransformerBlock(nn.Module):
         v0: Optional[torch.Tensor] = None,
         vr_params=None,
         kv_cache: Optional[KVCache] = None,
+        local_window: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         pos_offset = kv_cache.seq_len if kv_cache is not None else 0
         h1 = self.norm1(x)
@@ -438,6 +684,7 @@ class TransformerBlock(nn.Module):
             v0=v0,
             vr_params=vr_params,
             kv_cache=kv_cache,
+            local_window=local_window,
         )
         x = x + h
 
@@ -523,13 +770,56 @@ class MicroAgentLM(nn.Module):
             self.mtp_proj = None
             self.mtp_norm = None
 
+        if config.use_engram:
+            self.engram_layers = nn.ModuleList(
+                [EngramMemoryLayer(config, slot_idx=i) for i in range(len(config.engram_exec_steps))]
+            )
+            self.register_buffer("engram_canon_map", torch.arange(config.vocab_size, dtype=torch.long))
+        else:
+            self.engram_layers = None
+            self.engram_canon_map = None
+
         cos, sin = precompute_rope_freqs(
             config.head_dim, config.max_seq_len, theta=config.rope_theta
         )
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
+        if config.local_window > 0:
+            cos_l, sin_l = precompute_rope_freqs(
+                config.head_dim, config.max_seq_len, theta=config.local_rope_theta
+            )
+            self.register_buffer("rope_cos_local", cos_l, persistent=False)
+            self.register_buffer("rope_sin_local", sin_l, persistent=False)
+        else:
+            self.rope_cos_local = None
+            self.rope_sin_local = None
 
         self._init_weights()
+
+    def set_engram_canon_map(self, canon_ids: List[int]) -> None:
+        if self.engram_canon_map is not None:
+            assert len(canon_ids) == self.config.vocab_size
+            self.engram_canon_map.copy_(torch.tensor(canon_ids, dtype=torch.long, device=self.engram_canon_map.device))
+
+    @torch.no_grad()
+    def update_moe_biases(self, gamma: float = 0.002) -> Dict[str, float]:
+        if not self.config.use_moe:
+            return {}
+        mins, maxs = [], []
+        for mod in self.modules():
+            if isinstance(mod, DeepSeekMoEFFN):
+                st = mod.update_expert_bias(gamma=gamma)
+                mins.append(st["min_ratio"])
+                maxs.append(st["max_ratio"])
+        return {
+            "moe_min_ratio": round(min(mins), 3) if mins else 1.0,
+            "moe_max_ratio": round(max(maxs), 3) if maxs else 1.0,
+        }
+
+    def engram_gate_means(self) -> List[float]:
+        if self.engram_layers is None:
+            return []
+        return [round(layer._last_gate_mean, 3) for layer in self.engram_layers]
 
     def _init_weights(self) -> None:
         std = 0.02
@@ -539,7 +829,14 @@ class MicroAgentLM(nn.Module):
                 if name.endswith("w_attn_gate"):
                     nn.init.zeros_(mod.weight)
                     continue
-                s = std * residual_scale if (name.endswith("wo") or name.endswith("w_down")) else std
+                is_res = (
+                    name.endswith("wo")
+                    or name.endswith("w_down")
+                    or name.endswith("shared_down")
+                    or ".experts_down." in name
+                    or name.endswith(".w_v")
+                )
+                s = std * residual_scale if is_res else std
                 nn.init.normal_(mod.weight, mean=0.0, std=s)
                 if mod.bias is not None:
                     if name.endswith("gate_proj"):
@@ -547,7 +844,8 @@ class MicroAgentLM(nn.Module):
                     else:
                         nn.init.zeros_(mod.bias)
             elif isinstance(mod, nn.Embedding):
-                nn.init.normal_(mod.weight, mean=0.0, std=std)
+                s = 0.01 if "engram_layers" in name else std
+                nn.init.normal_(mod.weight, mean=0.0, std=s)
 
     def create_kv_cache(
         self, batch_size: int = 1, device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32
@@ -563,6 +861,8 @@ class MicroAgentLM(nn.Module):
             dtype=dtype,
             copy_dim=self.config.copy_dim if self.pointer_copy is not None else 0,
             canon_dim=self.config.d_model if self.config.use_canon else 0,
+            engram_layers=len(self.config.engram_exec_steps) if self.engram_layers is not None else 0,
+            engram_dim=self.config.d_model if self.engram_layers is not None else 0,
         )
 
     def _quant_emb_weight(self) -> torch.Tensor:
@@ -601,8 +901,21 @@ class MicroAgentLM(nn.Module):
                 f"Sequence length {end_pos} exceeds max_seq_len {self.config.max_seq_len}"
             )
 
-        cos = self.rope_cos[pos_offset:end_pos]
-        sin = self.rope_sin[pos_offset:end_pos]
+        cos_g = self.rope_cos[pos_offset:end_pos]
+        sin_g = self.rope_sin[pos_offset:end_pos]
+        cos_l = self.rope_cos_local[pos_offset:end_pos] if self.rope_cos_local is not None else cos_g
+        sin_l = self.rope_sin_local[pos_offset:end_pos] if self.rope_sin_local is not None else sin_g
+
+        all_canon_ids = None
+        engram_step_to_slot: Dict[int, int] = {}
+        if self.engram_layers is not None and self.engram_canon_map is not None:
+            if kv_cache is not None and kv_cache.engram_token_cache is not None:
+                all_ids_e = kv_cache.update_engram_tokens(idx)
+            else:
+                all_ids_e = idx
+            all_canon_ids = self.engram_canon_map[all_ids_e]
+            for slot_i, step_num in enumerate(self.config.engram_exec_steps):
+                engram_step_to_slot[step_num] = slot_i
 
         x0 = self._embed_tokens(idx)
         x = x0
@@ -611,6 +924,15 @@ class MicroAgentLM(nn.Module):
 
         def run_block(block: TransformerBlock, cur_x: torch.Tensor) -> torch.Tensor:
             nonlocal v0, exec_step
+            if exec_step in engram_step_to_slot and self.engram_layers is not None and all_canon_ids is not None:
+                slot = engram_step_to_slot[exec_step]
+                e_buf = (
+                    kv_cache.engram_canon_cache[slot]
+                    if (kv_cache is not None and kv_cache.engram_canon_cache is not None)
+                    else None
+                )
+                cur_x = self.engram_layers[slot](cur_x, all_canon_ids, pos_offset=pos_offset, canon_hist=e_buf)
+
             if self.xr_lambdas is not None and self.x0_lambdas is not None:
                 cur_x = self.xr_lambdas[exec_step] * cur_x + self.x0_lambdas[exec_step] * x0
             vr_params = None
@@ -619,14 +941,16 @@ class MicroAgentLM(nn.Module):
                     vr_params = (self.vr_a1[exec_step], self.vr_a2[exec_step], self.vr_sc[exec_step])
                 elif self.val_lambdas is not None:
                     vr_params = torch.sigmoid(self.val_lambdas[exec_step])
+            is_glob = self.config.is_global_step(exec_step)
             out_x, raw_v = block(
                 cur_x,
-                cos,
-                sin,
+                cos_g if is_glob else cos_l,
+                sin_g if is_glob else sin_l,
                 exec_step=exec_step,
                 v0=v0 if exec_step > 0 else None,
                 vr_params=vr_params,
                 kv_cache=kv_cache,
+                local_window=0 if is_glob else self.config.local_window,
             )
             if exec_step == 0:
                 v0 = raw_v
@@ -699,6 +1023,7 @@ class MicroAgentLM(nn.Module):
         )
         unique_total = sum(p.numel() for p in self.parameters()) - mtp_params
         emb_params = sum(p.numel() for p in self.tok_emb.parameters())
+        engram_params = sum(p.numel() for p in self.engram_layers.parameters()) if self.engram_layers is not None else 0
         recurrent_params = sum(p.numel() for p in self.recurrent.parameters())
         copy_params = (
             sum(p.numel() for p in self.pointer_copy.parameters())
@@ -710,6 +1035,7 @@ class MicroAgentLM(nn.Module):
             "unique_params": unique_total,
             "effective_params": unique_total + extra_virtual,
             "embedding_params": emb_params,
+            "engram_params": engram_params,
             "recurrent_core_params": recurrent_params,
             "pointer_copy_params": copy_params,
             "mtp_train_only_params": mtp_params,

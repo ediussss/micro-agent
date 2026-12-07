@@ -19,6 +19,7 @@ from microagent.tokenizer import ByteBPETokenizer
 
 MAGIC_V1 = b"MAGENT01"
 MAGIC_V2 = b"MAGENT02"
+MAGIC_V3 = b"MAGENT03"
 Q4_BLOCK = 32
 
 
@@ -72,9 +73,14 @@ def write_qmat(f: BinaryIO, weight: torch.Tensor, quant_mode: int) -> None:
         raise ValueError(f"Unsupported quant_mode={quant_mode}")
 
 
+def _is_v6_model(cfg: ModelConfig) -> bool:
+    return bool(cfg.use_moe or cfg.use_engram or cfg.local_window > 0)
+
+
 def _is_v3_model(cfg: ModelConfig) -> bool:
     return bool(
-        cfg.ffn_type != "swiglu"
+        _is_v6_model(cfg)
+        or cfg.ffn_type != "swiglu"
         or cfg.use_canon
         or cfg.use_gated_attn
         or cfg.use_norm_vr
@@ -89,15 +95,19 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ModelConfig.from_dict(ckpt["config"])
     model = MicroAgentLM(cfg).eval()
-    model.load_state_dict(ckpt["state_dict"])
+    sd = ckpt["state_dict"] if "state_dict" in ckpt else ckpt["model"]
+    model.load_state_dict(sd, strict=True)
 
+    is_v6 = _is_v6_model(cfg)
     is_v3 = _is_v3_model(cfg)
     ffn_type_id = 1 if cfg.ffn_type == "relu2" else 0
+    if is_v6 and quant_mode != 1:
+        raise ValueError("v6-Pro MAGENT03 is strictly INT8-only (quant='i8').")
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
         # 1. Magic + Config header
-        f.write(MAGIC_V2 if is_v3 else MAGIC_V1)
+        f.write(MAGIC_V3 if is_v6 else (MAGIC_V2 if is_v3 else MAGIC_V1))
         f.write(
             struct.pack(
                 "<16Iff",
@@ -134,6 +144,31 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
                     1 if cfg.use_depth_norm_scale else 0,
                 )
             )
+        if is_v6:
+            f.write(
+                struct.pack(
+                    "<10If",
+                    1 if cfg.use_moe else 0,
+                    int(cfg.n_routed_experts),
+                    int(cfg.n_active_experts),
+                    int(cfg.d_shared_ff),
+                    int(cfg.d_expert_ff),
+                    1 if cfg.use_engram else 0,
+                    int(cfg.engram_buckets),
+                    int(cfg.engram_heads),
+                    int(cfg.engram_dim),
+                    int(cfg.local_window),
+                    float(cfg.local_rope_theta),
+                )
+            )
+            e_steps = list(cfg.engram_exec_steps) if cfg.use_engram else []
+            f.write(struct.pack("<I", len(e_steps)))
+            if e_steps:
+                f.write(struct.pack(f"<{len(e_steps)}I", *e_steps))
+            g_steps = list(cfg.global_exec_steps) if cfg.local_window > 0 else []
+            f.write(struct.pack("<I", len(g_steps)))
+            if g_steps:
+                f.write(struct.pack(f"<{len(g_steps)}I", *g_steps))
 
         # 2. Embedded BPE Tokenizer
         f.write(struct.pack("<I", len(tok.special_tokens)))
@@ -145,7 +180,7 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
         for a, b in tok.merges:
             f.write(struct.pack("<II", a, b))
 
-        # 3. Tied Token Embeddings (always INT8 or Q4 matching quant_mode)
+        # 3. Tied Token Embeddings (INT8 or Q4 matching quant_mode)
         write_qmat(f, model.tok_emb.weight, quant_mode)
 
         # 4. Unique Transformer Blocks in deterministic order: prelude -> recurrent -> coda
@@ -167,7 +202,16 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
             write_f32_array(f, blk.norm2.weight)
             if is_v3 and cfg.use_canon:
                 write_f32_array(f, blk.canon_c.conv.weight.squeeze(1).t().contiguous())
-            if ffn_type_id == 1:
+            if is_v6 and cfg.use_moe:
+                # Fine-Grained ReLU^2 DeepSeekMoE: shared + router/bias + E routed experts (col-major w_down!)
+                write_qmat_i8(f, blk.ffn.shared_up.weight)
+                write_qmat_i8(f, blk.ffn.shared_down.weight.t().contiguous())
+                write_f32_array(f, blk.ffn.w_router.weight)
+                write_f32_array(f, blk.ffn.expert_bias)
+                for e_up, e_dn in zip(blk.ffn.experts_up, blk.ffn.experts_down):
+                    write_qmat_i8(f, e_up.weight)
+                    write_qmat_i8(f, e_dn.weight.t().contiguous())
+            elif ffn_type_id == 1:
                 # ReLU^2 FFN: row-major w_up + COLUMN-MAJOR transposed w_down [d_ff][d_model] for sparse zero-skipping!
                 write_qmat(f, blk.ffn.w_up.weight, quant_mode)
                 write_qmat(f, blk.ffn.w_down.weight.t().contiguous(), quant_mode)
@@ -180,7 +224,6 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
         write_f32_array(f, model.loop_step_emb)
         if cfg.use_value_residual:
             if is_v3 and cfg.use_norm_vr:
-                # Precompute exact (c_local, c_v0) = sc * (a1, a2) / sqrt(a1^2 + a2^2 + 1e-8)
                 a1 = model.vr_a1.detach().cpu().float()
                 a2 = model.vr_a2.detach().cpu().float()
                 sc = model.vr_sc.detach().cpu().float()
@@ -194,7 +237,7 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
             write_f32_array(f, model.x0_lambdas)
         write_f32_array(f, model.norm_f.weight)
 
-        # 6. PointerCopyHead (keep compact copy head in INT8 even in Q4 mode for razor-sharp copying!)
+        # 6. PointerCopyHead (keep compact copy head in INT8 for razor-sharp copying!)
         if cfg.use_pointer_copy:
             pc = model.pointer_copy
             write_qmat_i8(f, pc.q_proj.weight)
@@ -205,8 +248,21 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
             write_f32_array(f, pc.gate_proj.bias)
             write_f32_array(f, pc.log_scale)
 
+        # 7. DeepSeek Engram O(1) Conditional N-Gram Memory (MAGENT03)
+        if is_v6 and cfg.use_engram:
+            cmap = model.engram_canon_map.detach().cpu().tolist()
+            f.write(struct.pack(f"<{len(cmap)}H", *[int(x) for x in cmap]))
+            for elayer in model.engram_layers:
+                for tbl in elayer.tables:
+                    write_qmat_i8(f, tbl.weight)
+                write_qmat_i8(f, elayer.w_k.weight)
+                write_qmat_i8(f, elayer.w_v.weight)
+                write_f32_array(f, elayer.q_norm.weight)
+                write_f32_array(f, elayer.k_norm.weight)
+                write_f32_array(f, elayer.canon.conv.weight.squeeze(1).t().contiguous())
+
     mb = os.path.getsize(out_path) / (1024 * 1024)
-    fmt = "MAGENT02" if is_v3 else "MAGENT01"
+    fmt = "MAGENT03" if is_v6 else ("MAGENT02" if is_v3 else "MAGENT01")
     print(f"[export] Wrote {out_path} ({fmt} {quant.upper()}) -> {mb:.3f} MB ({os.path.getsize(out_path):,} bytes)", flush=True)
     return mb
 
@@ -217,7 +273,7 @@ def main() -> None:
     parser.add_argument("--checkpoint-q4", type=str, default="", help="Optional separate Q4_0 QAT checkpoint for --out-q4")
     parser.add_argument("--tokenizer", type=str, default="checkpoints/tokenizer.json")
     parser.add_argument("--out-i8", type=str, default="checkpoints/micro_agent_i8.magent")
-    parser.add_argument("--out-q4", type=str, default="checkpoints/micro_agent_q4.magent")
+    parser.add_argument("--out-q4", type=str, default="")
     args = parser.parse_args()
 
     if args.out_i8:

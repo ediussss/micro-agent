@@ -239,12 +239,16 @@ class HybridMuonAdamW:
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            if (
+            if "engram" in name and "tables" in name:
+                # Sparse O(1) lookup tables must use AdamW with 0 weight decay so rare n-grams never erode!
+                adam_nodecay_params.append(p)
+            elif (
                 p.ndim == 2
                 and min(p.shape) >= 2
                 and "tok_emb" not in name
                 and "lm_head" not in name
                 and "w_attn_gate" not in name
+                and "w_router" not in name
             ):
                 muon_params.append(p)
             elif p.ndim >= 2:

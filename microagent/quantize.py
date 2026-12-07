@@ -114,7 +114,7 @@ class Int8PackedEmbedding(nn.Module):
 
 
 def set_qat_mode(model: nn.Module, enabled: bool, bits: int = 8) -> None:
-    """Enable or disable STE INT8 / Q4_0 INT4 QAT across all QATLinear layers and tied embedding."""
+    """Enable or disable STE INT8 / Q4_0 INT4 QAT across all QATLinear, Engram, and tied embedding layers."""
     if hasattr(model, "qat_enabled"):
         model.qat_enabled = enabled
     if hasattr(model, "qat_bits"):
@@ -123,6 +123,8 @@ def set_qat_mode(model: nn.Module, enabled: bool, bits: int = 8) -> None:
         if isinstance(mod, QATLinear):
             mod.qat_enabled = enabled
             mod.qat_bits = bits
+        elif hasattr(mod, "qat_enabled") and mod is not model:
+            mod.qat_enabled = enabled
 
 
 def convert_to_int8_packed(model: nn.Module) -> nn.Module:

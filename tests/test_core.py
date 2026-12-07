@@ -209,6 +209,72 @@ class TestModelAndKVCache(unittest.TestCase):
         _, loss1 = model(x, y)
         self.assertLess(loss1.item(), loss0.item())
 
+    def test_v6_pro_moe_engram_hybrid_kv_parity(self):
+        torch.manual_seed(6)
+        # Verify production preset parameter budget (8.13M unique / 2.35M active)
+        prod_cfg = get_model_preset("cpu-micro-v6-pro")
+        prod_model = MicroAgentLM(prod_cfg)
+        stats = prod_model.count_parameters()
+        self.assertGreater(stats["unique_params"], 8_000_000)
+        self.assertLess(stats["unique_params"], 8_300_000)
+        self.assertGreater(stats["engram_params"], 2_000_000)
+        self.assertGreater(stats["pointer_copy_params"], 10_000)
+        self.assertEqual(stats["unique_layers"], 5)
+        self.assertEqual(stats["effective_layers"], 8)
+        del prod_model
+
+        # Compact v6-Pro config with small sliding window W=10 to test ring-buffer wrap fast
+        cfg = get_model_preset("cpu-micro-v6-pro")
+        cfg.vocab_size = 160
+        cfg.d_model = 64
+        cfg.n_heads = 4
+        cfg.n_kv_heads = 2
+        cfg.n_routed_experts = 4
+        cfg.n_active_experts = 2
+        cfg.d_shared_ff = 64
+        cfg.d_expert_ff = 32
+        cfg.engram_buckets = 127
+        cfg.engram_heads = 4
+        cfg.engram_dim = 8
+        cfg.local_window = 10
+        cfg.max_seq_len = 48
+        model = MicroAgentLM(cfg).eval()
+
+        # Sequence length 22 > local_window_size=10 exercises ring-buffer wraparound
+        idx = torch.randint(0, cfg.vocab_size, (1, 22))
+        with torch.no_grad():
+            full_logits, _ = model(idx)
+
+            cache1 = model.create_kv_cache(batch_size=1)
+            step_outs = [model(idx[:, t : t + 1], kv_cache=cache1)[0] for t in range(idx.size(1))]
+            diff_step = (full_logits - torch.cat(step_outs, dim=1)).abs().max().item()
+            self.assertLess(diff_step, 1e-4, f"v6-Pro token-by-token hybrid KV mismatch: {diff_step}")
+
+            pre = model.create_kv_cache(batch_size=1)
+            l0, _ = model(idx[:, :7], kv_cache=pre)
+            cl = pre.clone()
+            l1, _ = model(idx[:, 7:15], kv_cache=cl)
+            l2 = [model(idx[:, t : t + 1], kv_cache=cl)[0] for t in range(15, 22)]
+            diff_chunk = (full_logits - torch.cat([l0, l1] + l2, dim=1)).abs().max().item()
+            self.assertLess(diff_chunk, 1e-4, f"v6-Pro chunked clone hybrid KV mismatch: {diff_chunk}")
+
+        # Verify INT8 STE QAT + aux-loss-free MoE bias update + Engram gradient flow
+        model.train()
+        set_qat_mode(model, True, bits=8)
+        opt = HybridMuonAdamW(model, muon_lr=0.015, adam_lr=2e-3)
+        x = torch.randint(0, cfg.vocab_size, (2, 20))
+        y = torch.randint(0, cfg.vocab_size, (2, 20))
+        _, loss0 = model(x, y)
+        for _ in range(3):
+            opt.zero_grad()
+            _, loss = model(x, y)
+            loss.backward()
+            opt.step()
+            model.update_moe_biases(gamma=0.01)
+        _, loss1 = model(x, y)
+        self.assertLess(loss1.item(), loss0.item())
+
+
 
 
 class TestToolsAndSandbox(unittest.TestCase):

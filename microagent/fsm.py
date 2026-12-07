@@ -30,9 +30,9 @@ class AgentFSM:
         tokenizer: ByteBPETokenizer,
         tool_names: List[str],
         max_tool_calls: int = 4,
-        max_think_tokens: int = 24,
+        max_think_tokens: int = 36,
         max_call_tokens: int = 128,
-        max_ans_tokens: int = 300,
+        max_ans_tokens: int = 420,
     ):
         self.tok = tokenizer
         self.vocab_size = tokenizer.vocab_size
@@ -54,6 +54,9 @@ class AgentFSM:
         self.ans_id = tokenizer.token_id("<|ans|>")
 
         self.special_ids: Set[int] = set(range(len(tokenizer.special_tokens)))
+        self.domain_ids: Set[int] = {
+            i for i, t in enumerate(tokenizer.special_tokens) if t.startswith("<|dom:")
+        }
         self.content_mask = torch.ones(self.vocab_size, dtype=torch.bool)
         for sid in self.special_ids:
             self.content_mask[sid] = False
@@ -125,6 +128,9 @@ class AgentFSM:
                 mask[self.ans_id] = True
                 return mask.to(device)
             mask = self.content_mask.clone()
+            if self.think_len == 0:
+                for did in self.domain_ids:
+                    mask[did] = True
             if self.think_len >= 1:
                 if self.calls_used < self.max_tool_calls:
                     mask[self.call_id] = True

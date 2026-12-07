@@ -20,6 +20,18 @@ SPECIAL_TOKENS: List[str] = [
     "<|ans|>",
 ]
 
+# Explicit domain markers for MicroAgent v6-Pro (IDs 10..15; Physics of LM Part 3.3 + MoE specialization)
+DOMAIN_TOKENS: List[str] = [
+    "<|dom:py|>",
+    "<|dom:rs|>",
+    "<|dom:cpp|>",
+    "<|dom:sec|>",
+    "<|dom:tool|>",
+    "<|dom:2k|>",
+]
+
+V6_SPECIAL_TOKENS: List[str] = SPECIAL_TOKENS + DOMAIN_TOKENS
+
 # Pre-tokenization pattern (canonical space-free splitting for PointerCopyHead parity):
 # 1. Single digits [0-9] are ALWAYS split individually (never merged into multi-digit chunks)
 # 2. Words/identifiers split WITHOUT gluing leading spaces, so `topaz` after `<|obs|>`,
@@ -323,6 +335,43 @@ class ByteBPETokenizer:
     def decode_token_bytes(self, tid: int) -> bytes:
         """Return exact bytes for a non-special token ID (used by FSM prefix trie)."""
         return self.vocab_bytes.get(tid, b"")
+
+    def build_engram_canon_map(self) -> List[int]:
+        """Build deterministic canonical token-ID compression map for DeepSeek Engram N-gram hashing.
+
+        Collapses ASCII case and repeated whitespace into canonical IDs (cutting N-gram cardinality ~20-25%)
+        while keeping each special/domain token mapped to its own distinct ID.
+        """
+        canon_ids: List[int] = [0] * self.vocab_size
+        norm_to_cid: Dict[bytes, int] = {}
+        next_cid = self.byte_offset
+        for tid in range(self.vocab_size):
+            if tid < self.byte_offset:
+                canon_ids[tid] = tid
+                continue
+            raw = self.vocab_bytes.get(tid, b"")
+            # Lowercase ASCII & collapse consecutive whitespace bytes into single space
+            norm_buf = bytearray()
+            prev_ws = False
+            for b in raw:
+                if b in (9, 10, 13, 32):
+                    if not prev_ws:
+                        norm_buf.append(32)
+                        prev_ws = True
+                else:
+                    if 65 <= b <= 90:
+                        norm_buf.append(b + 32)
+                    else:
+                        norm_buf.append(b)
+                    prev_ws = False
+            key = bytes(norm_buf)
+            cid = norm_to_cid.get(key)
+            if cid is None:
+                cid = next_cid
+                norm_to_cid[key] = cid
+                next_cid += 1
+            canon_ids[tid] = cid
+        return canon_ids
 
     def save(self, path: str) -> None:
         payload = {

@@ -40,6 +40,20 @@ class ModelConfig:
     use_depth_norm_scale: bool = False  # Sun et al. 2025 1/sqrt(exec_step+1) norm scaling
     use_mtp: bool = False               # DeepSeek-V3 / Qwen4 t+2 auxiliary Multi-Token Prediction head
     use_z_loss: bool = False            # PaLM / IMU-1 logit Z-loss regularization (1e-4)
+    # --- v6-Pro Frontier Breakthrough Switches (defaults keep v1-v5 checkpoints 100% compatible) ---
+    use_moe: bool = False               # Fine-Grained ReLU^2 DeepSeekMoE (shared + Top-K routed)
+    n_routed_experts: int = 12
+    n_active_experts: int = 2
+    d_shared_ff: int = 256
+    d_expert_ff: int = 192
+    use_engram: bool = False            # DeepSeek Engram O(1) 2/3-gram conditional memory lookup
+    engram_exec_steps: tuple = (0, 7)
+    engram_buckets: int = 5441          # Prime bucket count per hash head
+    engram_heads: int = 4               # Hash heads per n-gram order (2 orders x 4 = 8 heads)
+    engram_dim: int = 24                # Per-head dim (8 x 24 = 192 == d_model)
+    local_window: int = 0               # 0 = all global; >0 = Gemma-3 Hybrid SWA local window
+    local_rope_theta: float = 10000.0   # Local sliding-window RoPE base frequency
+    global_exec_steps: tuple = ()       # Execution steps using full 2K global attention
 
     @property
     def head_dim(self) -> int:
@@ -54,12 +68,24 @@ class ModelConfig:
     def n_effective_layers(self) -> int:
         return self.prelude_layers + self.recurrent_layers * self.n_loops + self.coda_layers
 
+    def is_global_step(self, exec_step: int) -> bool:
+        if self.local_window <= 0:
+            return True
+        return exec_step in self.global_exec_steps
+
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["engram_exec_steps"] = list(self.engram_exec_steps)
+        d["global_exec_steps"] = list(self.global_exec_steps)
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ModelConfig":
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        if "engram_exec_steps" in valid and isinstance(valid["engram_exec_steps"], list):
+            valid["engram_exec_steps"] = tuple(int(x) for x in valid["engram_exec_steps"])
+        if "global_exec_steps" in valid and isinstance(valid["global_exec_steps"], list):
+            valid["global_exec_steps"] = tuple(int(x) for x in valid["global_exec_steps"])
         return cls(**valid)
 
 
@@ -221,6 +247,49 @@ PRESETS: Dict[str, ModelConfig] = {
         use_depth_norm_scale=True,
         use_mtp=True,
         use_z_loss=True,
+    ),
+    # v6-Pro Frontier Edge Agent (~8.09M unique INT8 / ~2.15M active per token, strictly NO Q4_0):
+    # All 4 breakthroughs: Fine-Grained ReLU^2 DeepSeekMoE (1x256 shared + 12x192 Top-2 = 640 active),
+    # DeepSeek Engram O(1) 2/3-gram conditional memory (2 layers x 8 heads x 5441 x 24),
+    # Code-ASCII 2,048 BPE (+6 <|dom:*|> tags), and Gemma-3 Hybrid 4-Local (W=256) / 4-Global (2K) Attn!
+    "cpu-micro-v6-pro": ModelConfig(
+        name="cpu-micro-v6-pro",
+        vocab_size=2048,
+        max_seq_len=2048,
+        d_model=192,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=640,
+        prelude_layers=1,
+        recurrent_layers=3,
+        n_loops=2,
+        coda_layers=1,
+        rope_theta=50000.0,
+        copy_dim=64,
+        special_token_cutoff=16,
+        dropout=0.0,
+        ffn_type="relu2",
+        use_canon=True,
+        canon_kernel=4,
+        use_gated_attn=True,
+        use_norm_vr=True,
+        use_x0_skip=True,
+        use_depth_norm_scale=True,
+        use_mtp=True,
+        use_z_loss=True,
+        use_moe=True,
+        n_routed_experts=12,
+        n_active_experts=2,
+        d_shared_ff=256,
+        d_expert_ff=192,
+        use_engram=True,
+        engram_exec_steps=(0, 7),
+        engram_buckets=5441,
+        engram_heads=4,
+        engram_dim=24,
+        local_window=256,
+        local_rope_theta=10000.0,
+        global_exec_steps=(1, 3, 5, 7),
     ),
     # ~11.8M unique params, 16 effective layers — single T4/RTX GPU
     "gpu-small": ModelConfig(

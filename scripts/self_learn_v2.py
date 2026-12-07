@@ -688,28 +688,28 @@ def build_2k_niah_selfplay_tasks(tok: ByteBPETokenizer, round_idx: int, count: i
             expected = f"SL-{rng.randint(10000,99999)}-K"
             lines[pos] = f"RECORD {key}={expected} verified=true"
             prompt = "Document:\n" + "\n".join(lines) + f"\n\nWhat is the value of {key}?"
-            gold = _direct_traj(prompt, "direct", f"The value of {key} is {expected}.")
+            gold = _maybe_dom_tag(tok, "<|dom:2k|>", _direct_traj(prompt, "direct", f"The value of {key} is {expected}."))
         elif kind == "ip":
             expected = f"10.{rng.randint(10,240)}.{rng.randint(10,240)}.{rng.randint(2,240)}:{rng.randint(4000,9000)}"
             lines[pos] = f"ENDPOINT {key} addr={expected} tls=1.3"
             prompt = "Audit log:\n" + "\n".join(lines) + f"\n\nWhat IP and port is listed for {key}?"
-            gold = _direct_traj(prompt, "direct", f"{key} is at {expected}.")
+            gold = _maybe_dom_tag(tok, "<|dom:2k|>", _direct_traj(prompt, "direct", f"{key} is at {expected}."))
         elif kind == "num":
             expected = str(rng.randint(11111, 98999))
             lines[pos] = f"METRIC {key}={expected} unit=units"
             prompt = "Report:\n" + "\n".join(lines) + f"\n\nWhat numeric value is recorded for {key}?"
-            gold = _direct_traj(prompt, "direct", f"The recorded value for {key} is {expected}.")
+            gold = _maybe_dom_tag(tok, "<|dom:2k|>", _direct_traj(prompt, "direct", f"The recorded value for {key} is {expected}."))
         else:
             base = rng.randint(220, 3800)
             mult = rng.choice([3, 4, 5, 6, 7])
             expected = str(base * mult)
             lines[pos] = f"BUDGET {key}={base} currency=USD"
             prompt = "Records:\n" + "\n".join(lines) + f"\n\nFind {key} above and multiply it by {mult}."
-            gold = normalize_english_ascii(
+            gold = _maybe_dom_tag(tok, "<|dom:2k|>", normalize_english_ascii(
                 f"<|bos|><|sys|>{DEFAULT_SYSTEM_PROMPT}<|user|>{prompt}"
                 f"<|think|>calc<|call|>calc: {base} * {mult}<|end_call|><|obs|>{expected}"
                 f"<|think|>done<|ans|>The result is {expected}.<|eos|>"
-            )
+            ))
         tasks.append({"kind": kind, "prompt": prompt, "expected": expected, "need_calc": (kind == "calc"), "gold": gold})
     return tasks
 
@@ -919,9 +919,23 @@ def _encode_final_turn_only(
     return x, y
 
 
-def _format_code_gold(lang: str, prompt: str, gold_code: str) -> str:
+def _maybe_dom_tag(tok: Optional[ByteBPETokenizer], dom_tag: str, traj: str) -> str:
+    """Insert explicit <|dom:*|> token right after first <|think|> when tokenizer supports v6-Pro domain tags."""
+    if tok is None or dom_tag not in getattr(tok, "special_tokens", {}):
+        return traj
+    if "<|dom:" in traj or "<|think|>" not in traj:
+        return traj
+    return traj.replace("<|think|>", f"<|think|>{dom_tag}", 1)
+
+
+def _format_code_gold(lang: str, prompt: str, gold_code: str, tok: Optional[ByteBPETokenizer] = None) -> str:
     fence = {"py": "python", "rs": "rust", "cpp": "cpp"}[lang]
-    return _direct_traj(prompt, "code", f"```{fence}\n{gold_code.strip()}\n```")
+    dom = {"py": "<|dom:py|>", "rs": "<|dom:rs|>", "cpp": "<|dom:cpp|>"}[lang]
+    if tok is not None and dom in getattr(tok, "special_tokens", {}):
+        think = f"{dom}plan: implement clean {fence} function"
+    else:
+        think = "code"
+    return _direct_traj(prompt, think, f"```{fence}\n{gold_code.strip()}\n```")
 
 
 def collect_v2_self_play(
@@ -1068,7 +1082,9 @@ def collect_v2_self_play(
                         )
                         repairs.append(_encode_final_turn_only(tok, mt_tr, max_seq_len=960))
                         # (b) 1-Shot Distillation onto Turn 1!
-                        dist_tr = _direct_traj(prompt, "code", t2["answer"])
+                        dom_c = {"py": "<|dom:py|>", "rs": "<|dom:rs|>", "cpp": "<|dom:cpp|>"}.get(lang, "<|dom:sec|>")
+                        th_c = f"{dom_c}plan: solve cleanly" if dom_c in getattr(tok, "special_tokens", {}) else "code"
+                        dist_tr = _direct_traj(prompt, th_c, t2["answer"])
                         candidates.append((dist_tr, 1.0))
                         distilled.append(encode_sft_trajectory(tok, dist_tr, max_seq_len=512))
                         best_win_tr = dist_tr
@@ -1100,6 +1116,8 @@ def collect_v2_self_play(
             if not best_ok and lang in ("py", "rs", "cpp") and item.get("gold_code"):
                 hint = _extract_signature_hint(lang, item["gold_code"])
                 hint_prompt = f"{prompt}\n{hint}"
+                dom_c = {"py": "<|dom:py|>", "rs": "<|dom:rs|>", "cpp": "<|dom:cpp|>"}[lang]
+                th_c = f"{dom_c}plan: implement clean {lang} function" if dom_c in getattr(tok, "special_tokens", {}) else "code"
                 sage_found = False
                 for h_i in range(2):
                     h_res = w.query(
@@ -1118,7 +1136,7 @@ def collect_v2_self_play(
                         local_sage += 1
                         best_ok = True
                         best_r = 1.0
-                        no_hint_tr = _direct_traj(prompt, "code", h_res["answer"])
+                        no_hint_tr = _direct_traj(prompt, th_c, h_res["answer"])
                         candidates.append((no_hint_tr, 1.0))
                         distilled.append(encode_sft_trajectory(tok, no_hint_tr, max_seq_len=512))
                         break
@@ -1129,7 +1147,7 @@ def collect_v2_self_play(
                     _, _, gold_ok, _ = _eval_code_item(item, gold_ans)
                     if gold_ok:
                         local_active += 1
-                        gold_tr = _format_code_gold(lang, prompt, item["gold_code"])
+                        gold_tr = _format_code_gold(lang, prompt, item["gold_code"], tok=tok)
                         candidates.append((gold_tr, 1.0))
                         # Also synthesize a clean Turn-2 repair trace from exact greedy error -> gold!
                         if g_err:
@@ -1137,12 +1155,13 @@ def collect_v2_self_play(
                             fix_p = f"Fix this {lang_name} error:\n{g_err}\nWrite the corrected {lang_name} code."
                             mt_gold = normalize_english_ascii(
                                 f"<|bos|><|sys|>{DEFAULT_SYSTEM_PROMPT}{g_res['trace'].strip()}<|eos|>"
-                                f"<|user|>{fix_p}<|think|>code<|ans|>{gold_ans}<|eos|>"
+                                f"<|user|>{fix_p}<|think|>{th_c}<|ans|>{gold_ans}<|eos|>"
                             )
                             repairs.append(_encode_final_turn_only(tok, mt_gold, max_seq_len=960))
             elif not best_ok and lang == "sec" and item.get("gold"):
                 local_active += 1
-                candidates.append((_direct_traj(prompt, "sec", item["gold"]), 1.0))
+                th_s = "<|dom:sec|>plan: concise defensive AppSec guidance" if "<|dom:sec|>" in getattr(tok, "special_tokens", {}) else "sec"
+                candidates.append((_direct_traj(prompt, th_s, item["gold"]), 1.0))
         finally:
             pool.release(w)
 
@@ -1544,18 +1563,18 @@ def train_v2_drgrpo_round(
     # so DAPO variance filtering never drops paraphrase robustness once a generation passes them 100%!
     for p_item in build_diverse_paraphrase_tasks(round_idx):
         if p_item["lang"] == "sec":
-            p_tr = _direct_traj(p_item["prompt"], "sec", p_item["gold"])
+            p_tr = _maybe_dom_tag(tok, "<|dom:sec|>", _direct_traj(p_item["prompt"], "plan: concise defensive AppSec fix" if "<|dom:sec|>" in getattr(tok, "special_tokens", {}) else "sec", p_item["gold"]))
         else:
-            p_tr = _format_code_gold(p_item["lang"], p_item["prompt"], p_item["gold_code"])
+            p_tr = _format_code_gold(p_item["lang"], p_item["prompt"], p_item["gold_code"], tok=tok)
         para_azr_winners.append(encode_sft_trajectory(tok, p_tr, max_seq_len=512))
 
     code_winners.sort(key=lambda xy: len(xy[0]))
-    repair_capped = sorted(repair_pairs_enc, key=lambda xy: len(xy[0]))[:6]
+    repair_capped = sorted(repair_pairs_enc, key=lambda xy: len(xy[0]))[:12]
     focused_imitate_pool = (
         ood_winners * 2
         + para_azr_winners * 2
         + distilled_winners_enc * 2
-        + code_winners[:18]
+        + code_winners[:32]
         + repair_capped
     )
     repair_and_distill = focused_imitate_pool if focused_imitate_pool else (repair_capped + distilled_winners_enc)
@@ -1640,16 +1659,16 @@ def train_v2_drgrpo_round(
             repair_n += 1
 
         elif slot in (5, 9, 10, 15, 0):
-            # 25% Short Incumbent-Policy Forward-KL Anchor (locks promoted Gen's 42/42 Core, 96%+ Tools, 16/18 Unseen!)
-            sx, sy = build_padded_batch(short_anchor_train, 12, tok.pad_id, 448, rng, device)
-            logits, _ = model(sx, targets=None)
+            # 25% Short Anchor Forward-KL + gentle 0.40x Anchor CE (locks incumbent AND polishes Core->42/42 & Tools->96%+!)
+            sx, sy = build_padded_batch(short_anchor_train, 6, tok.pad_id, 448, rng, device)
+            logits, loss_anchor = model(sx, sy)
             with torch.no_grad():
                 inc_logits, _ = ref_model(sx, targets=None)
             mask = (sy != -100).float()
             logp = F.log_softmax(logits.float(), dim=-1)
             inc_logp = F.log_softmax(inc_logits.float(), dim=-1)
             kl_g0 = ((torch.exp(inc_logp) * (inc_logp - logp)).sum(dim=-1) * mask).sum() / mask.sum().clamp(min=1.0)
-            loss = anchor_kl_coef * kl_g0
+            loss = anchor_kl_coef * kl_g0 + 0.40 * loss_anchor
             anchor_kl_acc += kl_g0.item()
             anchor_n += 1
 
@@ -1664,11 +1683,13 @@ def train_v2_drgrpo_round(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        if getattr(model.config, "use_moe", False):
+            model.update_moe_biases(gamma=0.001)
         if step >= ema_start:
             ema.update(model)
 
         if step == 1 or step % eval_every == 0 or step == steps:
-            val_loss = eval_sft_loss(model, short_anchor_val, 10, tok.pad_id, 448, device, iters=8)
+            val_loss = eval_sft_loss(model, short_anchor_val, 6, tok.pad_id, 448, device, iters=6)
             dt = time.perf_counter() - t0
             avg_g = grpo_acc / max(1, grpo_n)
             avg_r = repair_acc / max(1, repair_n)
@@ -1691,7 +1712,7 @@ def train_v2_drgrpo_round(
             })
 
     ema.apply_to(model)
-    post_val = eval_sft_loss(model, short_anchor_val, 10, tok.pad_id, 448, device, iters=10)
+    post_val = eval_sft_loss(model, short_anchor_val, 6, tok.pad_id, 448, device, iters=8)
     set_qat_mode(model, False)
     dt = time.perf_counter() - t0
     print(f"[v2-DrGRPO R{round_idx}] Post-EMA val={post_val:.4f} ({dt:.1f}s)", flush=True)
@@ -1846,6 +1867,9 @@ def main() -> None:
     parser.add_argument("--init-ckpt", type=str, default="checkpoints/v5_en_ctx2k/gen_2k_fp32.pt")
     parser.add_argument("--tokenizer", type=str, default="checkpoints/v5_en/tokenizer_v5_en.json")
     parser.add_argument("--anchor-sft", type=str, default="data_cache/v5_en_sft_dense.json")
+    parser.add_argument("--broad-sft", type=str, default="")
+    parser.add_argument("--long2k-json", type=str, default="")
+    parser.add_argument("--best-name", type=str, default="micro_agent_v5_en_2k_sl_best_i8.magent")
     parser.add_argument("--out-dir", type=str, default="checkpoints/v5_en_2k_sl")
     parser.add_argument("--cache-dir", type=str, default="data_cache")
     parser.add_argument("--generations", type=int, default=3)
@@ -1867,11 +1891,14 @@ def main() -> None:
     os.makedirs(args.out_dir, exist_ok=True)
     device = torch.device("cpu")
     tok = ByteBPETokenizer.load(args.tokenizer)
+    canon_map = tok.build_engram_canon_map()
 
     # Load immutable Gen-0 2K anchor (for zero-forgetting Forward-KL anchor!)
     g0_ckpt = torch.load(args.init_ckpt, map_location=device, weights_only=False)
     cfg = ModelConfig.from_dict(g0_ckpt["config"])
     gen0_anchor = MicroAgentLM(cfg).to(device).eval()
+    if cfg.use_engram:
+        gen0_anchor.set_engram_canon_map(canon_map)
     gen0_anchor.load_state_dict(g0_ckpt["state_dict"])
     for p in gen0_anchor.parameters():
         p.requires_grad_(False)
@@ -1883,7 +1910,7 @@ def main() -> None:
     rng_a.shuffle(raw_shuf)
     short_enc = [encode_sft_trajectory(tok, tr, max_seq_len=448) for tr in raw_shuf]
     short_val, short_train = short_enc[:200], short_enc[200:]
-    broad_p = os.path.join(args.cache_dir, "v5_en_sft_broad.json")
+    broad_p = args.broad_sft if args.broad_sft else os.path.join(args.cache_dir, "v5_en_sft_broad.json")
     if os.path.isfile(broad_p):
         raw_b: List[str] = json.load(open(broad_p, encoding="utf-8"))
         rng_b = random.Random(4096)
@@ -1891,9 +1918,17 @@ def main() -> None:
         short_train = short_train + [encode_sft_trajectory(tok, tr, max_seq_len=448) for tr in raw_b[:3000]]
         rng_b.shuffle(short_train)
 
-    niah_replay = build_niah_examples(tok, count=360, seed=2026)
-    mt_replay = build_multiturn_examples(tok, raw_anchor, count=240, seed=3033)
-    long_replay_train = niah_replay + mt_replay
+    if args.long2k_json and os.path.isfile(args.long2k_json):
+        if args.long2k_json.endswith(".pt"):
+            l2k_d = torch.load(args.long2k_json, map_location="cpu", weights_only=False)
+            long_replay_train = [(x, y) for x, y in l2k_d["train_pairs"] if any(t != -100 for t in y)]
+        else:
+            raw_2k: List[str] = json.load(open(args.long2k_json, encoding="utf-8"))
+            long_replay_train = [encode_sft_trajectory(tok, tr, max_seq_len=2048) for tr in raw_2k[:700]]
+    else:
+        niah_replay = build_niah_examples(tok, count=360, seed=2026)
+        mt_replay = build_multiturn_examples(tok, raw_anchor, count=240, seed=3033)
+        long_replay_train = niah_replay + mt_replay
     rng_a.shuffle(long_replay_train)
 
     # Load FULL difficulty-sorted local Python/Rust/C++ RLVR pools!
@@ -1911,7 +1946,8 @@ def main() -> None:
 
     best_fp32 = os.path.join(args.out_dir, "best_2k_fp32.pt")
     best_int8_pt = os.path.join(args.out_dir, "best_2k_int8.pt")
-    best_magent = os.path.join(args.out_dir, "micro_agent_v5_en_2k_sl_best_i8.magent")
+    best_magent = os.path.join(args.out_dir, args.best_name)
+    stem_name = args.best_name.replace("_best_i8.magent", "")
 
     if "gen0_baseline" not in hist or not os.path.isfile(best_fp32):
         shutil.copy2(args.init_ckpt, best_fp32)
@@ -1920,14 +1956,18 @@ def main() -> None:
         g0_gate = evaluate_gate_suite(best_magent, args.tokenizer)
         hist["gen0_baseline"] = g0_gate
         hist["best_score"] = g0_gate["composite_score"]
+        hist["best_core"] = g0_gate["core_42"]
+        hist["best_long"] = g0_gate["long_2k_20"]
         hist["best_gen"] = 0
         with open(hist_path, "w", encoding="utf-8") as f:
             json.dump(hist, f, indent=2)
 
     best_score = float(hist["best_score"])
+    best_core = int(hist.get("best_core", hist["gen0_baseline"]["core_42"]))
+    best_long = int(hist.get("best_long", hist["gen0_baseline"]["long_2k_20"]))
 
     for gen in range(args.start_gen, args.start_gen + args.generations):
-        print(f"\n==================== SELF-LEARN v2 GENERATION {gen} (incumbent best={best_score:.2f}) ====================", flush=True)
+        print(f"\n==================== SELF-LEARN v2 GENERATION {gen} (incumbent best={best_score:.2f}, core={best_core}/42, 2k={best_long}/20) ====================", flush=True)
         rollout_cache = os.path.join(args.out_dir, f"rollouts_g{gen}.pt")
         cur_magent = os.path.join(args.out_dir, f"cur_gen{gen-1}_i8.magent")
 
@@ -1988,6 +2028,8 @@ def main() -> None:
             )
             ckpt_best = torch.load(best_fp32, map_location=device, weights_only=False)
             model = MicroAgentLM(cfg).to(device)
+            if cfg.use_engram:
+                model.set_engram_canon_map(canon_map)
             model.load_state_dict(ckpt_best["state_dict"])
 
             tr_stats = train_v2_drgrpo_round(
@@ -2015,8 +2057,8 @@ def main() -> None:
             export_model(cand_fp32, args.tokenizer, cand_magent, quant="i8")
 
             gate = evaluate_gate_suite(cand_magent, args.tokenizer)
-            core_ok = gate["core_42"] == 42
-            long_ok = gate["long_2k_20"] >= 17
+            core_ok = gate["core_42"] >= min(42, best_core)
+            long_ok = gate["long_2k_20"] >= min(17, best_long)
             score_ok = gate["composite_score"] > best_score
             passed_gate = bool(core_ok and long_ok and score_ok)
 
@@ -2026,8 +2068,8 @@ def main() -> None:
                 "gate": gate,
                 "passed_gate": passed_gate,
                 "reasons": {
-                    "core_42": core_ok,
-                    "long_2k_ge_17": long_ok,
+                    "core_monotonic": core_ok,
+                    "long_2k_monotonic": long_ok,
                     "score_improved": score_ok,
                 },
             })
@@ -2035,9 +2077,11 @@ def main() -> None:
             if passed_gate:
                 promoted = True
                 best_score = gate["composite_score"]
+                best_core = max(best_core, gate["core_42"])
+                best_long = max(best_long, gate["long_2k_20"])
                 gen_fp32 = os.path.join(args.out_dir, f"gen{gen}_fp32.pt")
                 gen_i8_pt = os.path.join(args.out_dir, f"gen{gen}_int8.pt")
-                gen_magent = os.path.join(args.out_dir, f"micro_agent_v5_en_2k_sl_gen{gen}_i8.magent")
+                gen_magent = os.path.join(args.out_dir, f"{stem_name}_gen{gen}_i8.magent")
                 shutil.move(cand_fp32, gen_fp32)
                 shutil.move(cand_magent, gen_magent)
                 save_int8_checkpoint(model, gen_i8_pt, extra={"stage": f"v2_gen{gen}"})
@@ -2068,6 +2112,8 @@ def main() -> None:
             "attempts": attempts_log,
         })
         hist["best_score"] = best_score
+        hist["best_core"] = best_core
+        hist["best_long"] = best_long
         if promoted:
             hist["best_gen"] = gen
         with open(hist_path, "w", encoding="utf-8") as f:

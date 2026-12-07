@@ -11,6 +11,32 @@ use crate::simd::{
 };
 use crate::tokenizer::ByteBPETokenizer;
 
+// Deterministic 31-bit-safe odd primes matching microagent/model.py BIT-FOR-BIT!
+const ENGRAM_HASH_M0: [u64; 16] = [
+    2654435761, 1597334677, 2246822519, 3266489917,
+    1103515245, 1664525131, 2147483629, 1846887523,
+    1327217885, 2038074743, 1794246731, 2097152011,
+    1402946737, 1938475621, 1618033989, 2113929221,
+];
+const ENGRAM_HASH_M1: [u64; 16] = [
+    1914728197, 2131131137, 1456789123, 1739284751,
+    2019283747, 1298374651, 1876543219, 1538291047,
+    2089172639, 1647382913, 1987654321, 1423567891,
+    1765432109, 2109876543, 1357924681, 1891234567,
+];
+const ENGRAM_HASH_M2: [u64; 16] = [
+    1234567891, 1982736451, 1654321097, 2048192837,
+    1777777779, 1398765431, 2123456789, 1512345679,
+    1834567891, 1476543217, 2065432109, 1698765433,
+    1954321097, 1312345673, 1789012349, 2001234569,
+];
+const ENGRAM_HASH_C0: [u64; 16] = [
+    1013904223, 1442695041, 1680712349, 1966134567,
+    1258291721, 1548586319, 1824261409, 2038072819,
+    1122334457, 1399999997, 1611111113, 1888888881,
+    1299709123, 1500450271, 1733333339, 1999999973,
+];
+
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub vocab_size: usize,
@@ -40,6 +66,20 @@ pub struct ModelConfig {
     pub use_norm_vr: bool,
     pub use_x0_skip: bool,
     pub use_depth_norm_scale: bool,
+    // v6-Pro (MAGENT03) Frontier flags (all false/0 for MAGENT01/MAGENT02!)
+    pub use_moe: bool,
+    pub n_routed_experts: usize,
+    pub n_active_experts: usize,
+    pub d_shared_ff: usize,
+    pub d_expert_ff: usize,
+    pub use_engram: bool,
+    pub engram_buckets: usize,
+    pub engram_heads: usize,
+    pub engram_dim: usize,
+    pub engram_exec_steps: Vec<usize>,
+    pub local_window: usize,
+    pub local_rope_theta: f32,
+    pub global_exec_steps: Vec<usize>,
 }
 
 impl ModelConfig {
@@ -50,6 +90,38 @@ impl ModelConfig {
     pub fn n_effective_layers(&self) -> usize {
         self.prelude_layers + self.recurrent_layers * self.n_loops + self.coda_layers
     }
+
+    #[inline(always)]
+    pub fn is_global_step(&self, exec_step: usize) -> bool {
+        self.local_window == 0 || self.global_exec_steps.contains(&exec_step)
+    }
+
+    #[inline(always)]
+    pub fn kv_cap_for_step(&self, exec_step: usize, cap_seq: usize) -> usize {
+        if self.is_global_step(exec_step) {
+            cap_seq
+        } else {
+            cap_seq.min(self.local_window)
+        }
+    }
+}
+
+pub struct MoeWeights {
+    pub shared_up: QMat,
+    pub shared_down: QMat,      // COLUMN-MAJOR [d_shared_ff][d_model]
+    pub w_router: Vec<f32>,     // [n_routed_experts * d_model]
+    pub expert_bias: Vec<f32>,  // [n_routed_experts]
+    pub experts_up: Vec<QMat>,
+    pub experts_down: Vec<QMat>, // COLUMN-MAJOR [d_expert_ff][d_model]
+}
+
+pub struct EngramLayerWeights {
+    pub tables: Vec<QMatI8>, // 2 * engram_heads tables of [engram_buckets, engram_dim]
+    pub w_k: QMatI8,         // [d_model, d_model]
+    pub w_v: QMatI8,         // [d_model, d_model]
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub canon: Vec<f32>,     // [canon_kernel * d_model]
 }
 
 pub struct BlockWeights {
@@ -64,9 +136,10 @@ pub struct BlockWeights {
     pub w_attn_gate: Vec<f32>, // [n_heads * d_model] if use_gated_attn
     pub norm2: Vec<f32>,
     pub canon_c: Vec<f32>, // [canon_kernel * d_model] if use_canon
-    pub w_gate: Option<QMat>, // Some for SwiGLU, None for ReLU^2
-    pub w_up: QMat,
-    pub w_down: QMat, // Row-major for SwiGLU, COLUMN-MAJOR [d_ff][d_model] for ReLU^2
+    pub w_gate: Option<QMat>, // Some for SwiGLU, None for ReLU^2/MoE
+    pub w_up: Option<QMat>,
+    pub w_down: Option<QMat>, // Row-major for SwiGLU, COLUMN-MAJOR [d_ff][d_model] for ReLU^2
+    pub moe: Option<MoeWeights>,
 }
 
 pub struct PointerCopyWeights {
@@ -91,12 +164,16 @@ pub struct MicroAgentModel {
     pub depth_norm_scales: Vec<f32>,
     pub norm_f: Vec<f32>,
     pub pointer_copy: Option<PointerCopyWeights>,
+    pub engram_canon_map: Vec<u16>,
+    pub engram_layers: Vec<EngramLayerWeights>,
     pub rope_cos: Vec<f32>,
     pub rope_sin: Vec<f32>,
+    pub rope_cos_local: Vec<f32>,
+    pub rope_sin_local: Vec<f32>,
 }
 
-/// Head-major contiguous FP16 (u16) per-execution-step KV-cache + Canon-A/C ring history + FP16 Pointer-Copy cache.
-/// Cuts KV memory and bandwidth in half (~4.25 MB total at 2,048 tokens) with hardware F16C acceleration!
+/// Head-major contiguous FP16 (u16) per-execution-step KV-cache (Hybrid Local Ring + Global 2K)
+/// + Canon-A/C ring history + Engram suffix/canon streaming state + FP16 Pointer-Copy cache.
 #[derive(Clone)]
 pub struct KVCache {
     pub seq_len: usize,
@@ -104,12 +181,17 @@ pub struct KVCache {
     pub n_kv_heads: usize,
     pub head_dim: usize,
     pub copy_dim: usize,
-    /// Layout: [exec_step][kv_h * max_seq_len * head_dim + pos * head_dim ..] stored as IEEE-754 f16 (u16)
+    pub step_kv_cap: Vec<usize>,
+    /// Layout: [exec_step][kv_h * step_kv_cap[exec_step] * head_dim + slot * head_dim ..] stored as IEEE-754 f16 (u16)
     pub k: Vec<Vec<u16>>,
     pub v: Vec<Vec<u16>>,
     /// Streaming Canon history: [exec_step][(canon_kernel - 1) * d_model]
     pub canon_a_hist: Vec<Vec<f32>>,
     pub canon_c_hist: Vec<Vec<f32>>,
+    /// Streaming Engram history: [engram_slot][(canon_kernel - 1) * d_model] + last 2 canonical token IDs
+    pub engram_canon_hist: Vec<Vec<f32>>,
+    pub engram_prev1: u64,
+    pub engram_prev2: u64,
     pub copy_k: Vec<u16>,
     pub token_ids: Vec<usize>,
 }
@@ -122,21 +204,35 @@ impl KVCache {
     pub fn with_capacity(cfg: &ModelConfig, cap_seq_len: usize) -> Self {
         let cap_seq = cap_seq_len.min(cfg.max_seq_len).max(1);
         let n_eff = cfg.n_effective_layers();
-        let cap = cfg.n_kv_heads * cap_seq * cfg.head_dim;
         let copy_dim = if cfg.use_pointer_copy { cfg.copy_dim } else { 0 };
         let canon_cap = if cfg.use_canon {
             cfg.canon_kernel.saturating_sub(1) * cfg.d_model
         } else {
             0
         };
+        let engram_canon_cap = if cfg.use_engram {
+            cfg.canon_kernel.saturating_sub(1) * cfg.d_model
+        } else {
+            0
+        };
+        let step_kv_cap: Vec<usize> = (0..n_eff)
+            .map(|step| cfg.kv_cap_for_step(step, cap_seq))
+            .collect();
+        let k = (0..n_eff)
+            .map(|step| vec![0u16; cfg.n_kv_heads * step_kv_cap[step] * cfg.head_dim])
+            .collect();
+        let v = (0..n_eff)
+            .map(|step| vec![0u16; cfg.n_kv_heads * step_kv_cap[step] * cfg.head_dim])
+            .collect();
         Self {
             seq_len: 0,
             max_seq_len: cap_seq,
             n_kv_heads: cfg.n_kv_heads,
             head_dim: cfg.head_dim,
             copy_dim,
-            k: (0..n_eff).map(|_| vec![0u16; cap]).collect(),
-            v: (0..n_eff).map(|_| vec![0u16; cap]).collect(),
+            step_kv_cap,
+            k,
+            v,
             canon_a_hist: if canon_cap > 0 {
                 (0..n_eff).map(|_| vec![0.0f32; canon_cap]).collect()
             } else {
@@ -147,6 +243,15 @@ impl KVCache {
             } else {
                 Vec::new()
             },
+            engram_canon_hist: if engram_canon_cap > 0 {
+                (0..cfg.engram_exec_steps.len())
+                    .map(|_| vec![0.0f32; engram_canon_cap])
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            engram_prev1: 0,
+            engram_prev2: 0,
             copy_k: vec![0u16; cap_seq * copy_dim],
             token_ids: vec![0usize; cap_seq],
         }
@@ -156,10 +261,13 @@ impl KVCache {
         assert!(src.seq_len <= self.max_seq_len, "Destination KVCache capacity too small");
         self.seq_len = src.seq_len;
         if src.seq_len > 0 {
-            let src_stride = src.max_seq_len * src.head_dim;
-            let dst_stride = self.max_seq_len * self.head_dim;
-            let active_len = src.seq_len * self.head_dim;
             for i in 0..self.k.len() {
+                let s_cap = src.step_kv_cap[i];
+                let d_cap = self.step_kv_cap[i];
+                let copy_slots = src.seq_len.min(s_cap).min(d_cap);
+                let src_stride = s_cap * self.head_dim;
+                let dst_stride = d_cap * self.head_dim;
+                let active_len = copy_slots * self.head_dim;
                 for h in 0..self.n_kv_heads {
                     let s_base = h * src_stride;
                     let d_base = h * dst_stride;
@@ -175,11 +283,15 @@ impl KVCache {
                 self.token_ids[..src.seq_len].copy_from_slice(&src.token_ids[..src.seq_len]);
             }
         }
-        // Always copy Canon history (tiny ~18 KB total; ensures clean zero state if src.seq_len == 0!)
         for i in 0..self.canon_a_hist.len() {
             self.canon_a_hist[i].copy_from_slice(&src.canon_a_hist[i]);
             self.canon_c_hist[i].copy_from_slice(&src.canon_c_hist[i]);
         }
+        for i in 0..self.engram_canon_hist.len() {
+            self.engram_canon_hist[i].copy_from_slice(&src.engram_canon_hist[i]);
+        }
+        self.engram_prev1 = src.engram_prev1;
+        self.engram_prev2 = src.engram_prev2;
     }
 }
 
@@ -197,6 +309,14 @@ pub struct Scratch {
     pub attn_gates: Vec<f32>,
     pub gate: Vec<f32>,
     pub up: Vec<f32>,
+    pub moe_tmp: Vec<f32>,
+    pub router_raw: Vec<f32>,
+    pub router_sel: Vec<f32>,
+    pub engram_e: Vec<f32>,
+    pub engram_k: Vec<f32>,
+    pub engram_v: Vec<f32>,
+    pub engram_qn: Vec<f32>,
+    pub engram_kn: Vec<f32>,
     pub h_final: Vec<f32>,
     pub logits: Vec<f32>,
     pub copy_q: Vec<f32>,
@@ -208,7 +328,8 @@ pub struct Scratch {
 impl Scratch {
     pub fn new(cfg: &ModelConfig) -> Self {
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let max_act = cfg.d_model.max(cfg.d_ff);
+        let max_ff = cfg.d_ff.max(cfg.d_shared_ff).max(cfg.d_expert_ff);
+        let max_act = cfg.d_model.max(max_ff);
         Self {
             x: vec![0.0; cfg.d_model],
             x0: vec![0.0; cfg.d_model],
@@ -220,8 +341,16 @@ impl Scratch {
             v0: vec![0.0; kv_dim],
             att: vec![0.0; cfg.max_seq_len],
             attn_gates: vec![1.0; cfg.n_heads],
-            gate: vec![0.0; cfg.d_ff],
-            up: vec![0.0; cfg.d_ff],
+            gate: vec![0.0; max_ff],
+            up: vec![0.0; max_ff],
+            moe_tmp: vec![0.0; cfg.d_model],
+            router_raw: vec![0.0; cfg.n_routed_experts.max(1)],
+            router_sel: vec![0.0; cfg.n_routed_experts.max(1)],
+            engram_e: vec![0.0; cfg.d_model],
+            engram_k: vec![0.0; cfg.d_model],
+            engram_v: vec![0.0; cfg.d_model],
+            engram_qn: vec![0.0; cfg.d_model],
+            engram_kn: vec![0.0; cfg.d_model],
             h_final: vec![0.0; cfg.d_model],
             logits: vec![0.0; cfg.vocab_size],
             copy_q: vec![0.0; cfg.copy_dim],
@@ -315,12 +444,14 @@ impl MicroAgentModel {
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        let is_v3 = if &magic == b"MAGENT02" {
-            true
+        let (is_v3, is_v6) = if &magic == b"MAGENT03" {
+            (true, true)
+        } else if &magic == b"MAGENT02" {
+            (true, false)
         } else if &magic == b"MAGENT01" {
-            false
+            (false, false)
         } else {
-            panic!("Invalid .magent magic header (expected MAGENT01 or MAGENT02)");
+            panic!("Invalid .magent magic header (expected MAGENT01, MAGENT02, or MAGENT03)");
         };
 
         let vocab_size = read_u32(&mut r)? as usize;
@@ -357,6 +488,47 @@ impl MicroAgentModel {
                 (0u32, false, 4usize, false, false, false, false)
             };
 
+        let (
+            use_moe,
+            n_routed_experts,
+            n_active_experts,
+            d_shared_ff,
+            d_expert_ff,
+            use_engram,
+            engram_buckets,
+            engram_heads,
+            engram_dim,
+            local_window,
+            local_rope_theta,
+            engram_exec_steps,
+            global_exec_steps,
+        ) = if is_v6 {
+            let um = read_u32(&mut r)? != 0;
+            let nre = read_u32(&mut r)? as usize;
+            let nae = read_u32(&mut r)? as usize;
+            let dsf = read_u32(&mut r)? as usize;
+            let def = read_u32(&mut r)? as usize;
+            let ue = read_u32(&mut r)? != 0;
+            let eb = read_u32(&mut r)? as usize;
+            let eh = read_u32(&mut r)? as usize;
+            let ed = read_u32(&mut r)? as usize;
+            let lw = read_u32(&mut r)? as usize;
+            let lrt = read_f32(&mut r)?;
+            let n_es = read_u32(&mut r)? as usize;
+            let mut es = Vec::with_capacity(n_es);
+            for _ in 0..n_es {
+                es.push(read_u32(&mut r)? as usize);
+            }
+            let n_gs = read_u32(&mut r)? as usize;
+            let mut gs = Vec::with_capacity(n_gs);
+            for _ in 0..n_gs {
+                gs.push(read_u32(&mut r)? as usize);
+            }
+            (um, nre, nae, dsf, def, ue, eb, eh, ed, lw, lrt, es, gs)
+        } else {
+            (false, 0, 0, 0, 0, false, 0, 0, 0, 0, 10000.0f32, Vec::new(), Vec::new())
+        };
+
         let cfg = ModelConfig {
             vocab_size,
             max_seq_len,
@@ -384,6 +556,19 @@ impl MicroAgentModel {
             use_norm_vr,
             use_x0_skip,
             use_depth_norm_scale,
+            use_moe,
+            n_routed_experts,
+            n_active_experts,
+            d_shared_ff,
+            d_expert_ff,
+            use_engram,
+            engram_buckets,
+            engram_heads,
+            engram_dim,
+            engram_exec_steps,
+            local_window,
+            local_rope_theta,
+            global_exec_steps,
         };
 
         let n_special = read_u32(&mut r)? as usize;
@@ -438,17 +623,43 @@ impl MicroAgentModel {
             } else {
                 Vec::new()
             };
-            let (w_gate, w_up, w_down) = if cfg.ffn_type == 1 {
+            let (w_gate, w_up, w_down, moe) = if cfg.use_moe {
+                let shared_up = QMat::I8(read_qmat_i8(&mut r)?);
+                let shared_down = QMat::I8(read_qmat_i8(&mut r)?);
+                let w_router = read_f32_vec(&mut r, cfg.n_routed_experts * cfg.d_model)?;
+                let expert_bias = read_f32_vec(&mut r, cfg.n_routed_experts)?;
+                let mut experts_up = Vec::with_capacity(cfg.n_routed_experts);
+                let mut experts_down = Vec::with_capacity(cfg.n_routed_experts);
+                for _ in 0..cfg.n_routed_experts {
+                    experts_up.push(QMat::I8(read_qmat_i8(&mut r)?));
+                    experts_down.push(QMat::I8(read_qmat_i8(&mut r)?));
+                }
                 (
                     None,
-                    read_qmat(&mut r, quant_mode)?,
-                    read_qmat(&mut r, quant_mode)?,
+                    None,
+                    None,
+                    Some(MoeWeights {
+                        shared_up,
+                        shared_down,
+                        w_router,
+                        expert_bias,
+                        experts_up,
+                        experts_down,
+                    }),
+                )
+            } else if cfg.ffn_type == 1 {
+                (
+                    None,
+                    Some(read_qmat(&mut r, quant_mode)?),
+                    Some(read_qmat(&mut r, quant_mode)?),
+                    None,
                 )
             } else {
                 (
                     Some(read_qmat(&mut r, quant_mode)?),
-                    read_qmat(&mut r, quant_mode)?,
-                    read_qmat(&mut r, quant_mode)?,
+                    Some(read_qmat(&mut r, quant_mode)?),
+                    Some(read_qmat(&mut r, quant_mode)?),
+                    None,
                 )
             };
             blocks.push(BlockWeights {
@@ -466,6 +677,7 @@ impl MicroAgentModel {
                 w_gate,
                 w_up,
                 w_down,
+                moe,
             });
         }
 
@@ -526,20 +738,60 @@ impl MicroAgentModel {
             None
         };
 
-        let half = cfg.head_dim / 2;
-        let mut rope_cos = vec![0.0f32; cfg.max_seq_len * half];
-        let mut rope_sin = vec![0.0f32; cfg.max_seq_len * half];
-        let inv_freq: Vec<f32> = (0..half)
-            .map(|i| 1.0 / cfg.rope_theta.powf((2 * i) as f32 / cfg.head_dim as f32))
-            .collect();
-        for pos in 0..cfg.max_seq_len {
-            let base = pos * half;
-            for i in 0..half {
-                let angle = (pos as f32) * inv_freq[i];
-                rope_cos[base + i] = angle.cos();
-                rope_sin[base + i] = angle.sin();
+        let (engram_canon_map, engram_layers) = if is_v6 && cfg.use_engram {
+            let mut cmap = Vec::with_capacity(cfg.vocab_size);
+            for _ in 0..cfg.vocab_size {
+                cmap.push(read_u16(&mut r)?);
             }
-        }
+            let n_el = cfg.engram_exec_steps.len();
+            let mut elayers = Vec::with_capacity(n_el);
+            for _ in 0..n_el {
+                let mut tables = Vec::with_capacity(2 * cfg.engram_heads);
+                for _ in 0..(2 * cfg.engram_heads) {
+                    tables.push(read_qmat_i8(&mut r)?);
+                }
+                let w_k = read_qmat_i8(&mut r)?;
+                let w_v = read_qmat_i8(&mut r)?;
+                let q_norm = read_f32_vec(&mut r, cfg.d_model)?;
+                let k_norm = read_f32_vec(&mut r, cfg.d_model)?;
+                let canon = read_f32_vec(&mut r, cfg.canon_kernel * cfg.d_model)?;
+                elayers.push(EngramLayerWeights {
+                    tables,
+                    w_k,
+                    w_v,
+                    q_norm,
+                    k_norm,
+                    canon,
+                });
+            }
+            (cmap, elayers)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let build_rope = |theta: f32| -> (Vec<f32>, Vec<f32>) {
+            let half = cfg.head_dim / 2;
+            let mut rc = vec![0.0f32; cfg.max_seq_len * half];
+            let mut rs = vec![0.0f32; cfg.max_seq_len * half];
+            let inv_freq: Vec<f32> = (0..half)
+                .map(|i| 1.0 / theta.powf((2 * i) as f32 / cfg.head_dim as f32))
+                .collect();
+            for pos in 0..cfg.max_seq_len {
+                let base = pos * half;
+                for i in 0..half {
+                    let angle = (pos as f32) * inv_freq[i];
+                    rc[base + i] = angle.cos();
+                    rs[base + i] = angle.sin();
+                }
+            }
+            (rc, rs)
+        };
+        let (rope_cos, rope_sin) = build_rope(cfg.rope_theta);
+        let (rope_cos_local, rope_sin_local) = if cfg.local_window > 0 {
+            build_rope(cfg.local_rope_theta)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok((
             Self {
@@ -554,19 +806,28 @@ impl MicroAgentModel {
                 depth_norm_scales,
                 norm_f,
                 pointer_copy,
+                engram_canon_map,
+                engram_layers,
                 rope_cos,
                 rope_sin,
+                rope_cos_local,
+                rope_sin_local,
             },
             tokenizer,
         ))
     }
 
     #[inline(always)]
-    fn apply_rope_heads(&self, vec: &mut [f32], n_heads: usize, pos: usize) {
+    fn apply_rope_heads(&self, vec: &mut [f32], n_heads: usize, pos: usize, is_global: bool) {
         let hd = self.cfg.head_dim;
         let half = hd / 2;
-        let cos = &self.rope_cos[pos * half..(pos + 1) * half];
-        let sin = &self.rope_sin[pos * half..(pos + 1) * half];
+        let (rc, rs) = if is_global || self.rope_cos_local.is_empty() {
+            (&self.rope_cos, &self.rope_sin)
+        } else {
+            (&self.rope_cos_local, &self.rope_sin_local)
+        };
+        let cos = &rc[pos * half..(pos + 1) * half];
+        let sin = &rs[pos * half..(pos + 1) * half];
         for h in 0..n_heads {
             let head = &mut vec[h * hd..(h + 1) * hd];
             for i in 0..half {
@@ -580,14 +841,86 @@ impl MicroAgentModel {
         }
     }
 
+    fn run_engram(
+        &self,
+        slot: usize,
+        c0: u64,
+        c1: u64,
+        c2: u64,
+        cache: &mut KVCache,
+        sc: &mut Scratch,
+    ) {
+        let el = &self.engram_layers[slot];
+        let d = self.cfg.d_model;
+        let nh = self.cfg.engram_heads;
+        let ed = self.cfg.engram_dim;
+        let p = self.cfg.engram_buckets as u64;
+        let base_s = (slot * 8) % 16;
+
+        // O(1) Multi-head 2-gram + 3-gram INT8 table lookups -> concatenated sc.engram_e[0..d]
+        for hi in 0..nh {
+            let s = base_s + hi;
+            let b_idx = (((c1 * ENGRAM_HASH_M1[s]) ^ (c0 * ENGRAM_HASH_M0[s]) ^ ENGRAM_HASH_C0[s]) % p) as usize;
+            let tbl = &el.tables[hi];
+            let scale = tbl.scales[b_idx];
+            let src = &tbl.data[b_idx * ed..(b_idx + 1) * ed];
+            let dst = &mut sc.engram_e[hi * ed..(hi + 1) * ed];
+            for j in 0..ed {
+                dst[j] = (src[j] as f32) * scale;
+            }
+        }
+        for hi in 0..nh {
+            let s = base_s + 4 + hi;
+            let b_idx = (((c2 * ENGRAM_HASH_M2[s]) ^ (c1 * ENGRAM_HASH_M1[s]) ^ (c0 * ENGRAM_HASH_M0[s]) ^ ENGRAM_HASH_C0[s]) % p) as usize;
+            let tbl = &el.tables[nh + hi];
+            let scale = tbl.scales[b_idx];
+            let src = &tbl.data[b_idx * ed..(b_idx + 1) * ed];
+            let dst = &mut sc.engram_e[(nh + hi) * ed..(nh + hi + 1) * ed];
+            for j in 0..ed {
+                dst[j] = (src[j] as f32) * scale;
+            }
+        }
+
+        // Quantize sc.engram_e ONCE for both W_K and W_V!
+        sc.qact.quantize_from(&sc.engram_e);
+        matvec_w8a8(&mut sc.engram_k, &sc.qact, &el.w_k);
+        matvec_w8a8(&mut sc.engram_v, &sc.qact, &el.w_v);
+
+        // Context-aware RMSNorm dot-product gate
+        rmsnorm(&mut sc.engram_qn, &sc.x, &el.q_norm, self.cfg.norm_eps);
+        rmsnorm(&mut sc.engram_kn, &sc.engram_k, &el.k_norm, self.cfg.norm_eps);
+        let gate_logit = dot_f32(&sc.engram_qn, &sc.engram_kn) / (d as f32).sqrt();
+        let alpha = 1.0 / (1.0 + (-gate_logit).exp());
+        for i in 0..d {
+            sc.engram_v[i] *= alpha;
+        }
+        // Causal Canon-1D residual
+        canon_step(&mut sc.engram_v, &mut cache.engram_canon_hist[slot], &el.canon, self.cfg.canon_kernel);
+        for i in 0..d {
+            sc.x[i] += sc.engram_v[i];
+        }
+    }
+
     fn run_block(
         &self,
         blk: &BlockWeights,
         exec_step: usize,
         pos: usize,
+        c0: u64,
+        c1: u64,
+        c2: u64,
         cache: &mut KVCache,
         sc: &mut Scratch,
     ) {
+        // -1. Optional DeepSeek Engram O(1) Conditional Memory right before this execution step
+        if self.cfg.use_engram {
+            for (slot, &step_num) in self.cfg.engram_exec_steps.iter().enumerate() {
+                if step_num == exec_step {
+                    self.run_engram(slot, c0, c1, c2, cache, sc);
+                }
+            }
+        }
+
         let d = self.cfg.d_model;
         let hd = self.cfg.head_dim;
         let nh = self.cfg.n_heads;
@@ -595,7 +928,9 @@ impl MicroAgentModel {
         let n_rep = nh / nkv;
         let kv_dim = nkv * hd;
         let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
-        let head_stride = cache.max_seq_len * hd;
+        let is_global = self.cfg.is_global_step(exec_step);
+        let cap_len = cache.step_kv_cap[exec_step];
+        let head_stride = cap_len * hd;
         let dscale = self.depth_norm_scales[exec_step];
 
         // 0. Optional x0 Residual Anchor (Modded-NanoGPT / v3 Apex)
@@ -635,9 +970,9 @@ impl MicroAgentModel {
             }
         }
 
-        // 3. RoPE
-        self.apply_rope_heads(&mut sc.q, nh, pos);
-        self.apply_rope_heads(&mut sc.k, nkv, pos);
+        // 3. RoPE (Global 50K or Local 10K!)
+        self.apply_rope_heads(&mut sc.q, nh, pos, is_global);
+        self.apply_rope_heads(&mut sc.k, nkv, pos, is_global);
 
         // 4. Value Residual Connection (unified for v2 standard VR & v3 Normalized VR!)
         if exec_step == 0 {
@@ -650,18 +985,19 @@ impl MicroAgentModel {
             }
         }
 
-        // 5. Write K, V into HEAD-MAJOR contiguous FP16 cache[exec_step][kv_h][pos]
+        // 5. Write K, V into HEAD-MAJOR contiguous FP16 cache (Ring slot for Local SWA, linear for Global!)
+        let write_slot = if is_global { pos } else { pos % cap_len };
         for kv_h in 0..nkv {
-            let dst_off = kv_h * head_stride + pos * hd;
+            let dst_off = kv_h * head_stride + write_slot * hd;
             let src_off = kv_h * hd;
             f32_slice_to_f16(&mut cache.k[exec_step][dst_off..dst_off + hd], &sc.k[src_off..src_off + hd]);
             f32_slice_to_f16(&mut cache.v[exec_step][dst_off..dst_off + hd], &sc.v[src_off..src_off + hd]);
         }
 
-        // 6. Contiguous Head-Major FP16 GQA Attention with F16C/AVX2 register-pinned V accumulation + Per-Head Gate
+        // 6. Contiguous Head-Major FP16 GQA Attention (Permutation-invariant ring scan for Local W=256!)
         let k_all = &cache.k[exec_step];
         let v_all = &cache.v[exec_step];
-        let seq_end = pos + 1;
+        let seq_end = if is_global { pos + 1 } else { (pos + 1).min(cap_len) };
 
         for h in 0..nh {
             let kv_h = h / n_rep;
@@ -707,26 +1043,76 @@ impl MicroAgentModel {
             sc.x[i] += sc.xb2[i];
         }
 
-        // 8. Pre-Norm (with fused Depth Norm Scale) + Optional Canon-C + FFN (Sparse ReLU^2 or SwiGLU)
+        // 8. Pre-Norm (with fused Depth Norm Scale) + Optional Canon-C + FFN (DeepSeekMoE, ReLU^2, or SwiGLU)
         rmsnorm_scaled(&mut sc.xb, &sc.x, &blk.norm2, self.cfg.norm_eps, dscale);
         if self.cfg.use_canon {
             canon_step(&mut sc.xb, &mut cache.canon_c_hist[exec_step], &blk.canon_c, self.cfg.canon_kernel);
         }
         sc.qact.quantize_from(&sc.xb);
-        if self.cfg.ffn_type == 1 {
-            // v3 Apex: ReLU^2 + Sparse Column-Major w_down (skips ~71-85% zeros, exact FP32 squared act!)
-            blk.w_up.matvec_quant(&mut sc.up, &sc.qact);
-            sparse_relu2_down(&mut sc.xb2, &sc.up, &blk.w_down);
+        if let Some(ref moe) = blk.moe {
+            // v6-Pro Fine-Grained ReLU^2 DeepSeekMoE: 1 Shared + Top-K Routed Experts!
+            let ds = self.cfg.d_shared_ff;
+            let de = self.cfg.d_expert_ff;
+            let ne = self.cfg.n_routed_experts;
+            let tk = self.cfg.n_active_experts;
+
+            // Always-on shared expert -> sc.xb2
+            moe.shared_up.matvec_quant(&mut sc.up[..ds], &sc.qact);
+            sparse_relu2_down(&mut sc.xb2, &sc.up[..ds], &moe.shared_down);
+
+            // Router logits -> sigmoid + aux-free bias selection -> Top-K normalized sigmoid weights
+            for e in 0..ne {
+                let logit = dot_f32(&moe.w_router[e * d..(e + 1) * d], &sc.xb);
+                let sig = 1.0 / (1.0 + (-logit).exp());
+                sc.router_raw[e] = sig;
+                sc.router_sel[e] = sig + moe.expert_bias[e];
+            }
+            // Select top-K distinct experts (stack array, zero heap alloc)
+            let mut chosen_idx = [0usize; 8];
+            let mut chosen_w = [0.0f32; 8];
+            let mut sum_w = 0.0f32;
+            for k in 0..tk {
+                let mut best_e = 0usize;
+                let mut best_s = f32::NEG_INFINITY;
+                for e in 0..ne {
+                    let s = sc.router_sel[e];
+                    if s > best_s {
+                        best_s = s;
+                        best_e = e;
+                    }
+                }
+                sc.router_sel[best_e] = f32::NEG_INFINITY;
+                chosen_idx[k] = best_e;
+                let rw = sc.router_raw[best_e];
+                chosen_w[k] = rw;
+                sum_w += rw;
+            }
+            let inv_w = 1.0 / (sum_w + 1e-8);
+            for k in 0..tk {
+                let e = chosen_idx[k];
+                let wk = chosen_w[k] * inv_w;
+                moe.experts_up[e].matvec_quant(&mut sc.up[..de], &sc.qact);
+                sparse_relu2_down(&mut sc.moe_tmp, &sc.up[..de], &moe.experts_down[e]);
+                for i in 0..d {
+                    sc.xb2[i] += wk * sc.moe_tmp[i];
+                }
+            }
+        } else if self.cfg.ffn_type == 1 {
+            // v3/v5 Apex: ReLU^2 + Sparse Column-Major w_down (skips ~71-85% zeros, exact FP32 squared act!)
+            let df = self.cfg.d_ff;
+            blk.w_up.as_ref().unwrap().matvec_quant(&mut sc.up[..df], &sc.qact);
+            sparse_relu2_down(&mut sc.xb2, &sc.up[..df], blk.w_down.as_ref().unwrap());
         } else {
             // v2 SwiGLU backward compatibility
-            blk.w_gate.as_ref().unwrap().matvec_quant(&mut sc.gate, &sc.qact);
-            blk.w_up.matvec_quant(&mut sc.up, &sc.qact);
-            for i in 0..self.cfg.d_ff {
+            let df = self.cfg.d_ff;
+            blk.w_gate.as_ref().unwrap().matvec_quant(&mut sc.gate[..df], &sc.qact);
+            blk.w_up.as_ref().unwrap().matvec_quant(&mut sc.up[..df], &sc.qact);
+            for i in 0..df {
                 let g = sc.gate[i];
                 sc.gate[i] = (g / (1.0 + (-g).exp())) * sc.up[i];
             }
-            sc.qact.quantize_q8_0_from(&sc.gate);
-            blk.w_down.matvec_quant(&mut sc.xb2, &sc.qact);
+            sc.qact.quantize_q8_0_from(&sc.gate[..df]);
+            blk.w_down.as_ref().unwrap().matvec_quant(&mut sc.xb2, &sc.qact);
         }
         for i in 0..d {
             sc.x[i] += sc.xb2[i];
@@ -743,6 +1129,17 @@ impl MicroAgentModel {
         let pos = cache.seq_len;
         assert!(pos < cache.max_seq_len && pos < self.cfg.max_seq_len, "KVCache overflow");
 
+        let (c0, c1, c2) = if self.cfg.use_engram {
+            let cur_c = self.engram_canon_map[token_id] as u64;
+            let prev1 = if pos >= 1 { cache.engram_prev1 } else { 0 };
+            let prev2 = if pos >= 2 { cache.engram_prev2 } else { 0 };
+            cache.engram_prev2 = prev1;
+            cache.engram_prev1 = cur_c;
+            (cur_c, prev1, prev2)
+        } else {
+            (0, 0, 0)
+        };
+
         self.tok_emb.dequant_row(token_id, &mut sc.x);
         if self.cfg.use_x0_skip {
             sc.x0.copy_from_slice(&sc.x);
@@ -753,7 +1150,7 @@ impl MicroAgentModel {
         let rec_end = pre_end + self.cfg.recurrent_layers;
 
         for b in 0..pre_end {
-            self.run_block(&self.blocks[b], exec_step, pos, cache, sc);
+            self.run_block(&self.blocks[b], exec_step, pos, c0, c1, c2, cache, sc);
             exec_step += 1;
         }
         for loop_idx in 0..self.cfg.n_loops {
@@ -762,12 +1159,12 @@ impl MicroAgentModel {
                 sc.x[i] += self.loop_step_emb[emb_off + i];
             }
             for b in pre_end..rec_end {
-                self.run_block(&self.blocks[b], exec_step, pos, cache, sc);
+                self.run_block(&self.blocks[b], exec_step, pos, c0, c1, c2, cache, sc);
                 exec_step += 1;
             }
         }
         for b in rec_end..self.blocks.len() {
-            self.run_block(&self.blocks[b], exec_step, pos, cache, sc);
+            self.run_block(&self.blocks[b], exec_step, pos, c0, c1, c2, cache, sc);
             exec_step += 1;
         }
 

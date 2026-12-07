@@ -28,6 +28,8 @@ pub struct AgentFSM {
     pub max_call_tokens: usize,
     pub max_ans_tokens: usize,
     pub special_count: usize,
+    pub domain_start: usize,
+    pub domain_end: usize,
 
     pub eos_id: usize,
     pub think_id: usize,
@@ -58,13 +60,25 @@ impl AgentFSM {
             }
             node.is_terminal = true;
         }
+        let mut dom_start = tok.byte_offset;
+        let mut dom_end = tok.byte_offset;
+        for (i, s) in tok.special_tokens.iter().enumerate() {
+            if s.starts_with("<|dom:") {
+                if dom_start == tok.byte_offset {
+                    dom_start = i;
+                }
+                dom_end = i + 1;
+            }
+        }
         Self {
             vocab_size: tok.vocab_size,
             max_tool_calls,
-            max_think_tokens: 24,
+            max_think_tokens: 36,
             max_call_tokens: 128,
-            max_ans_tokens: 300,
+            max_ans_tokens: 420,
             special_count: tok.byte_offset,
+            domain_start: dom_start,
+            domain_end: dom_end,
             eos_id: tok.token_id("<|eos|>"),
             think_id: tok.token_id("<|think|>"),
             call_id: tok.token_id("<|call|>"),
@@ -148,6 +162,7 @@ impl AgentFSM {
                         || tid == self.ans_id
                 } else {
                     tid >= self.special_count
+                        || (self.think_len == 0 && tid >= self.domain_start && tid < self.domain_end)
                         || (self.think_len >= 1
                             && ((tid == self.call_id && self.calls_used < self.max_tool_calls)
                                 || tid == self.ans_id))
