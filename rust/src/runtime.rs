@@ -87,6 +87,21 @@ impl AgentRuntime {
         &mut self,
         user_prompt: &str,
         tools: &mut ToolSuite,
+        on_event: Option<F>,
+    ) -> AgentResult
+    where
+        F: FnMut(&str, &str),
+    {
+        self.run_sampled(user_prompt, tools, 0.0, 0, 0, on_event)
+    }
+
+    pub fn run_sampled<F>(
+        &mut self,
+        user_prompt: &str,
+        tools: &mut ToolSuite,
+        temperature: f32,
+        top_k: usize,
+        seed: u64,
         mut on_event: Option<F>,
     ) -> AgentResult
     where
@@ -94,6 +109,7 @@ impl AgentRuntime {
     {
         let t_total_start = Instant::now();
         let mut model_ns: u128 = 0;
+        let mut rng_state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
 
         // Clone static prefix KV-cache with ZERO heap allocations!
         self.work_cache.copy_from(&self.prefix_cache);
@@ -124,7 +140,8 @@ impl AgentRuntime {
 
         for _ in 0..(self.max_tool_calls + 2) {
             let mut seg_ids: Vec<usize> = Vec::new();
-            let step_budget = 256usize.min(max_len.saturating_sub(self.work_cache.seq_len + 4)).max(16);
+            let step_budget = 320usize.min(max_len.saturating_sub(self.work_cache.seq_len + 4)).max(16);
+            fsm.max_ans_tokens = 300usize.min(step_budget.saturating_sub(36).max(8));
             let mut stopped_on: Option<usize> = None;
 
             while seg_ids.len() < step_budget && self.work_cache.seq_len < max_len - 2 {
@@ -186,24 +203,85 @@ impl AgentRuntime {
                 }
 
                 let mut best_id = eos_id;
-                let mut best_val = f32::NEG_INFINITY;
-                for (tid, &val) in self.scratch.logits.iter().enumerate() {
-                    if self.constrained && !fsm.is_allowed(tid) {
-                        continue;
-                    }
-                    let mut is_blk = false;
-                    for bi in 0..n_blocked {
-                        if blocked_toks[bi] == tid {
-                            is_blk = true;
-                            break;
+                if temperature <= 1e-6 {
+                    let mut best_val = f32::NEG_INFINITY;
+                    for (tid, &val) in self.scratch.logits.iter().enumerate() {
+                        if self.constrained && !fsm.is_allowed(tid) {
+                            continue;
+                        }
+                        let mut is_blk = false;
+                        for bi in 0..n_blocked {
+                            if blocked_toks[bi] == tid {
+                                is_blk = true;
+                                break;
+                            }
+                        }
+                        if is_blk {
+                            continue;
+                        }
+                        if val > best_val {
+                            best_val = val;
+                            best_id = tid;
                         }
                     }
-                    if is_blk {
-                        continue;
+                } else {
+                    let k = if top_k == 0 { 24 } else { top_k.min(64) };
+                    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+                    for (tid, &val) in self.scratch.logits.iter().enumerate() {
+                        if self.constrained && !fsm.is_allowed(tid) {
+                            continue;
+                        }
+                        let mut is_blk = false;
+                        for bi in 0..n_blocked {
+                            if blocked_toks[bi] == tid {
+                                is_blk = true;
+                                break;
+                            }
+                        }
+                        if is_blk {
+                            continue;
+                        }
+                        if top.len() < k {
+                            top.push((tid, val));
+                            if top.len() == k {
+                                top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            }
+                        } else if val > top[k - 1].1 {
+                            top[k - 1] = (tid, val);
+                            let mut j = k - 1;
+                            while j > 0 && top[j].1 > top[j - 1].1 {
+                                top.swap(j, j - 1);
+                                j -= 1;
+                            }
+                        }
                     }
-                    if val > best_val {
-                        best_val = val;
-                        best_id = tid;
+                    if !top.is_empty() {
+                        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let max_v = top[0].1;
+                        let inv_t = 1.0f32 / temperature;
+                        let mut sum_p = 0.0f32;
+                        let mut probs: Vec<f32> = Vec::with_capacity(top.len());
+                        for &(_, v) in &top {
+                            let p = ((v - max_v) * inv_t).exp();
+                            probs.push(p);
+                            sum_p += p;
+                        }
+                        // SplitMix64 step -> uniform f32 in [0, 1)
+                        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut z = rng_state;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        z ^= z >> 31;
+                        let u = ((z >> 40) as f32) * (1.0f32 / 16777216.0f32) * sum_p;
+                        let mut cdf = 0.0f32;
+                        best_id = top[0].0;
+                        for (idx, &p) in probs.iter().enumerate() {
+                            cdf += p;
+                            if u <= cdf {
+                                best_id = top[idx].0;
+                                break;
+                            }
+                        }
                     }
                 }
 

@@ -471,12 +471,18 @@ def _run_rust_test(code: str, test_main: str) -> Tuple[bool, bool, str]:
         bin_path = os.path.join(tmp, "test_bin")
         with open(rs_path, "w", encoding="utf-8") as f:
             f.write(src)
-        comp = subprocess.run(["rustc", "--edition=2021", rs_path, "-o", bin_path], capture_output=True, text=True, timeout=15)
+        try:
+            comp = subprocess.run(["rustc", "--edition=2021", rs_path, "-o", bin_path], capture_output=True, text=True, timeout=12)
+        except Exception as e:
+            return False, False, f"CompileErr: {str(e)[:120]}"
         if comp.returncode != 0:
             err = (comp.stderr or "").splitlines()
             msg = " | ".join(line for line in err if "error" in line)[:160] or (comp.stderr[:160])
             return False, False, msg
-        run = subprocess.run([bin_path], capture_output=True, text=True, timeout=3)
+        try:
+            run = subprocess.run([bin_path], capture_output=True, text=True, timeout=2)
+        except Exception as e:
+            return True, False, f"RuntimeErr: {str(e)[:120]}"
         if run.returncode == 0 and "ALL_PASS" in run.stdout:
             return True, True, ""
         return True, False, (run.stderr or run.stdout).strip()[:160]
@@ -502,12 +508,18 @@ def _run_cpp_test(code: str, test_main: str) -> Tuple[bool, bool, str]:
         bin_path = os.path.join(tmp, "test_bin")
         with open(cpp_path, "w", encoding="utf-8") as f:
             f.write(src)
-        comp = subprocess.run(["g++", "-std=c++17", "-O1", cpp_path, "-o", bin_path], capture_output=True, text=True, timeout=15)
+        try:
+            comp = subprocess.run(["g++", "-std=c++17", "-O1", cpp_path, "-o", bin_path], capture_output=True, text=True, timeout=12)
+        except Exception as e:
+            return False, False, f"CompileErr: {str(e)[:120]}"
         if comp.returncode != 0:
             err = (comp.stderr or "").splitlines()
             msg = " | ".join(line for line in err if "error:" in line)[:160] or (comp.stderr[:160])
             return False, False, msg
-        run = subprocess.run([bin_path], capture_output=True, text=True, timeout=3)
+        try:
+            run = subprocess.run([bin_path], capture_output=True, text=True, timeout=2)
+        except Exception as e:
+            return True, False, f"RuntimeErr: {str(e)[:120]}"
         if run.returncode == 0 and "ALL_PASS" in run.stdout:
             return True, True, ""
         return True, False, (run.stderr or run.stdout).strip()[:160]

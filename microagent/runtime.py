@@ -171,6 +171,7 @@ class AgentSession:
             tokenizer=tok,
             tool_names=self.rt.tools.tool_names,
             max_tool_calls=self.rt.max_tool_calls,
+            max_ans_tokens=min(300, max(64, max_len - self.cache.seq_len - 64)),
         )
 
         steps: List[AgentStep] = []
@@ -192,7 +193,8 @@ class AgentSession:
         max_loops = self.rt.max_tool_calls + 2
         for _ in range(max_loops):
             segment_ids: List[int] = []
-            step_budget = min(192, max(16, max_len - self.cache.seq_len - 4))
+            step_budget = min(320, max(16, max_len - self.cache.seq_len - 4))
+            fsm.max_ans_tokens = min(300, max(8, step_budget - 36))
             stopped_on: Optional[int] = None
 
             while len(segment_ids) < step_budget and self.cache.seq_len < max_len - 2:

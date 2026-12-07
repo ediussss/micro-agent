@@ -238,6 +238,71 @@ fn cmd_worker(args: &[String]) {
     }
 }
 
+fn escape_field(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "")
+}
+
+/// High-speed RLVR self-play worker: supports per-request temperature, top_k, and seed
+/// with lossless newline escaping so Python/Rust/C++ code and full tool traces survive intact!
+fn cmd_sample_worker(args: &[String]) {
+    let model_path = get_arg(args, "--model", "checkpoints/v5_en/micro_agent_v5_en_i8.magent");
+    let unconstrained = has_flag(args, "--unconstrained");
+    let (model, tok) = MicroAgentModel::load(&model_path).expect("Failed to load .magent model");
+    let mut rt = AgentRuntime::new(model, tok, 4, !unconstrained);
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut tools = ToolSuite::new(".", BTreeMap::new());
+    let _ = tools.py.ensure_started();
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        if line.trim() == "QUIT" { break; }
+        // Protocol: workspace \t init_mem \t temp \t top_k \t seed \t prompt
+        let parts: Vec<&str> = line.splitn(6, '\t').collect();
+        if parts.len() < 6 { continue; }
+        let ws = parts[0];
+        let mut init_mem = BTreeMap::new();
+        if !parts[1].is_empty() {
+            for kv in parts[1].split(";;") {
+                if let Some((k, v)) = kv.split_once('=') {
+                    init_mem.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        let temp: f32 = parts[2].parse().unwrap_or(0.0);
+        let top_k: usize = parts[3].parse().unwrap_or(24);
+        let seed: u64 = parts[4].parse().unwrap_or(0);
+        let prompt = parts[5].replace("\\n", "\n");
+
+        tools.reset_env(ws, init_mem);
+        let res = rt.run_sampled(&prompt, &mut tools, temp, top_k, seed, None::<fn(&str, &str)>);
+
+        let called: Vec<String> = res.steps.iter().filter_map(|s| s.tool_name.clone()).collect();
+        let mem_str: Vec<String> = tools.memory.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+
+        // Output: valid_syntax \t tokens \t model_ms \t called_csv \t mem_kv \t escaped_answer \t escaped_trace
+        let _ = writeln!(
+            stdout,
+            "{}\t{}\t{:.3}\t{}\t{}\t{}\t{}",
+            if res.valid_syntax { 1 } else { 0 },
+            res.tokens_generated,
+            res.model_ms,
+            called.join(","),
+            mem_str.join(";;"),
+            escape_field(&res.answer),
+            escape_field(&res.raw_trace)
+        );
+        let _ = stdout.flush();
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("chat");
@@ -247,8 +312,9 @@ fn main() {
         "parity" => cmd_parity(&args[2..]),
         "bench-speed" => cmd_bench_speed(&args[2..]),
         "worker" => cmd_worker(&args[2..]),
+        "sample-worker" => cmd_sample_worker(&args[2..]),
         _ => {
-            eprintln!("Usage: microagent <chat|run|parity|bench-speed|worker> [--model PATH] [--workspace DIR]");
+            eprintln!("Usage: microagent <chat|run|parity|bench-speed|worker|sample-worker> [--model PATH] [--workspace DIR]");
             std::process::exit(1);
         }
     }
