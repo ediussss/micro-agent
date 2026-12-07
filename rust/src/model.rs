@@ -5,8 +5,9 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use crate::simd::{
-    attn_weighted_sum, canon_step, dot_f32, f16_to_f32, matvec_w8a8, rmsnorm, rmsnorm_inplace,
-    rmsnorm_scaled, sparse_relu2_down, QMat, QMatI8, QMatQ4, QuantAct, Q4_BLOCK,
+    attn_weighted_sum_f16, canon_step, dot_f32, dot_f32_f16, f16_to_f32, f32_slice_to_f16,
+    matvec_w8a8, rmsnorm, rmsnorm_inplace, rmsnorm_scaled, sparse_relu2_down, QMat, QMatI8, QMatQ4,
+    QuantAct, Q4_BLOCK,
 };
 use crate::tokenizer::ByteBPETokenizer;
 
@@ -94,7 +95,8 @@ pub struct MicroAgentModel {
     pub rope_sin: Vec<f32>,
 }
 
-/// Head-major contiguous per-execution-step KV-cache + Canon-A/C ring history + Pointer-Copy cache.
+/// Head-major contiguous FP16 (u16) per-execution-step KV-cache + Canon-A/C ring history + FP16 Pointer-Copy cache.
+/// Cuts KV memory and bandwidth in half (~4.25 MB total at 2,048 tokens) with hardware F16C acceleration!
 #[derive(Clone)]
 pub struct KVCache {
     pub seq_len: usize,
@@ -102,20 +104,25 @@ pub struct KVCache {
     pub n_kv_heads: usize,
     pub head_dim: usize,
     pub copy_dim: usize,
-    /// Layout: [exec_step][kv_h * max_seq_len * head_dim + pos * head_dim ..]
-    pub k: Vec<Vec<f32>>,
-    pub v: Vec<Vec<f32>>,
+    /// Layout: [exec_step][kv_h * max_seq_len * head_dim + pos * head_dim ..] stored as IEEE-754 f16 (u16)
+    pub k: Vec<Vec<u16>>,
+    pub v: Vec<Vec<u16>>,
     /// Streaming Canon history: [exec_step][(canon_kernel - 1) * d_model]
     pub canon_a_hist: Vec<Vec<f32>>,
     pub canon_c_hist: Vec<Vec<f32>>,
-    pub copy_k: Vec<f32>,
+    pub copy_k: Vec<u16>,
     pub token_ids: Vec<usize>,
 }
 
 impl KVCache {
     pub fn new(cfg: &ModelConfig) -> Self {
+        Self::with_capacity(cfg, cfg.max_seq_len)
+    }
+
+    pub fn with_capacity(cfg: &ModelConfig, cap_seq_len: usize) -> Self {
+        let cap_seq = cap_seq_len.min(cfg.max_seq_len).max(1);
         let n_eff = cfg.n_effective_layers();
-        let cap = cfg.n_kv_heads * cfg.max_seq_len * cfg.head_dim;
+        let cap = cfg.n_kv_heads * cap_seq * cfg.head_dim;
         let copy_dim = if cfg.use_pointer_copy { cfg.copy_dim } else { 0 };
         let canon_cap = if cfg.use_canon {
             cfg.canon_kernel.saturating_sub(1) * cfg.d_model
@@ -124,12 +131,12 @@ impl KVCache {
         };
         Self {
             seq_len: 0,
-            max_seq_len: cfg.max_seq_len,
+            max_seq_len: cap_seq,
             n_kv_heads: cfg.n_kv_heads,
             head_dim: cfg.head_dim,
             copy_dim,
-            k: (0..n_eff).map(|_| vec![0.0f32; cap]).collect(),
-            v: (0..n_eff).map(|_| vec![0.0f32; cap]).collect(),
+            k: (0..n_eff).map(|_| vec![0u16; cap]).collect(),
+            v: (0..n_eff).map(|_| vec![0u16; cap]).collect(),
             canon_a_hist: if canon_cap > 0 {
                 (0..n_eff).map(|_| vec![0.0f32; canon_cap]).collect()
             } else {
@@ -140,21 +147,26 @@ impl KVCache {
             } else {
                 Vec::new()
             },
-            copy_k: vec![0.0f32; cfg.max_seq_len * copy_dim],
-            token_ids: vec![0usize; cfg.max_seq_len],
+            copy_k: vec![0u16; cap_seq * copy_dim],
+            token_ids: vec![0usize; cap_seq],
         }
     }
 
     pub fn copy_from(&mut self, src: &KVCache) {
+        assert!(src.seq_len <= self.max_seq_len, "Destination KVCache capacity too small");
         self.seq_len = src.seq_len;
         if src.seq_len > 0 {
-            let head_stride = self.max_seq_len * self.head_dim;
+            let src_stride = src.max_seq_len * src.head_dim;
+            let dst_stride = self.max_seq_len * self.head_dim;
             let active_len = src.seq_len * self.head_dim;
             for i in 0..self.k.len() {
                 for h in 0..self.n_kv_heads {
-                    let base = h * head_stride;
-                    self.k[i][base..base + active_len].copy_from_slice(&src.k[i][base..base + active_len]);
-                    self.v[i][base..base + active_len].copy_from_slice(&src.v[i][base..base + active_len]);
+                    let s_base = h * src_stride;
+                    let d_base = h * dst_stride;
+                    self.k[i][d_base..d_base + active_len]
+                        .copy_from_slice(&src.k[i][s_base..s_base + active_len]);
+                    self.v[i][d_base..d_base + active_len]
+                        .copy_from_slice(&src.v[i][s_base..s_base + active_len]);
                 }
             }
             if self.copy_dim > 0 {
@@ -583,7 +595,7 @@ impl MicroAgentModel {
         let n_rep = nh / nkv;
         let kv_dim = nkv * hd;
         let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
-        let head_stride = self.cfg.max_seq_len * hd;
+        let head_stride = cache.max_seq_len * hd;
         let dscale = self.depth_norm_scales[exec_step];
 
         // 0. Optional x0 Residual Anchor (Modded-NanoGPT / v3 Apex)
@@ -638,15 +650,15 @@ impl MicroAgentModel {
             }
         }
 
-        // 5. Write K, V into HEAD-MAJOR contiguous cache[exec_step][kv_h][pos]
+        // 5. Write K, V into HEAD-MAJOR contiguous FP16 cache[exec_step][kv_h][pos]
         for kv_h in 0..nkv {
             let dst_off = kv_h * head_stride + pos * hd;
             let src_off = kv_h * hd;
-            cache.k[exec_step][dst_off..dst_off + hd].copy_from_slice(&sc.k[src_off..src_off + hd]);
-            cache.v[exec_step][dst_off..dst_off + hd].copy_from_slice(&sc.v[src_off..src_off + hd]);
+            f32_slice_to_f16(&mut cache.k[exec_step][dst_off..dst_off + hd], &sc.k[src_off..src_off + hd]);
+            f32_slice_to_f16(&mut cache.v[exec_step][dst_off..dst_off + hd], &sc.v[src_off..src_off + hd]);
         }
 
-        // 6. Contiguous Head-Major GQA Attention with AVX2 register-pinned V accumulation + Per-Head Gate
+        // 6. Contiguous Head-Major FP16 GQA Attention with F16C/AVX2 register-pinned V accumulation + Per-Head Gate
         let k_all = &cache.k[exec_step];
         let v_all = &cache.v[exec_step];
         let seq_end = pos + 1;
@@ -660,7 +672,7 @@ impl MicroAgentModel {
 
             let mut max_s = f32::NEG_INFINITY;
             for t in 0..seq_end {
-                let s = dot_f32(q_head, &k_head_slice[t * hd..(t + 1) * hd]) * inv_sqrt_hd;
+                let s = dot_f32_f16(q_head, &k_head_slice[t * hd..(t + 1) * hd]) * inv_sqrt_hd;
                 sc.att[t] = s;
                 if s > max_s {
                     max_s = s;
@@ -679,7 +691,7 @@ impl MicroAgentModel {
             }
 
             let out_head = &mut sc.xb[h * hd..(h + 1) * hd];
-            attn_weighted_sum(out_head, &sc.att, v_head_slice, seq_end, hd);
+            attn_weighted_sum_f16(out_head, &sc.att, v_head_slice, seq_end, hd);
             if self.cfg.use_gated_attn {
                 let gh = sc.attn_gates[h];
                 for v in out_head.iter_mut() {
@@ -729,7 +741,7 @@ impl MicroAgentModel {
         compute_logits: bool,
     ) {
         let pos = cache.seq_len;
-        assert!(pos < self.cfg.max_seq_len, "KVCache overflow");
+        assert!(pos < cache.max_seq_len && pos < self.cfg.max_seq_len, "KVCache overflow");
 
         self.tok_emb.dequant_row(token_id, &mut sc.x);
         if self.cfg.use_x0_skip {
@@ -767,7 +779,7 @@ impl MicroAgentModel {
             let cd = self.cfg.copy_dim;
             matvec_w8a8(&mut sc.copy_k, &sc.qact, &pc.k_proj);
             rmsnorm_inplace(&mut sc.copy_k, &pc.k_norm, self.cfg.norm_eps);
-            cache.copy_k[pos * cd..(pos + 1) * cd].copy_from_slice(&sc.copy_k);
+            f32_slice_to_f16(&mut cache.copy_k[pos * cd..(pos + 1) * cd], &sc.copy_k);
             cache.token_ids[pos] = token_id;
         }
 
@@ -790,7 +802,7 @@ impl MicroAgentModel {
             let mut has_any = false;
             for j in 0..seq_len {
                 if cache.token_ids[j] >= self.cfg.special_token_cutoff {
-                    let s = dot_f32(&sc.copy_q, &cache.copy_k[j * cd..(j + 1) * cd]) * pc.scale;
+                    let s = dot_f32_f16(&sc.copy_q, &cache.copy_k[j * cd..(j + 1) * cd]) * pc.scale;
                     sc.copy_scores[j] = s;
                     if s > max_cs {
                         max_cs = s;

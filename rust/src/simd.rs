@@ -33,6 +33,72 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Convert f32 to IEEE-754 binary16 (u16) with round-to-nearest-even (portable scalar fallback).
+#[inline(always)]
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7BFF; // Clamp finite overflow to max finite f16 (65504.0) instead of Inf!
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - e);
+        let round = (m >> 13) + ((m >> 12) & 1);
+        return sign | (round as u16);
+    }
+    let half_mant = mant + 0x0000_0FFF + ((mant >> 13) & 1);
+    if (half_mant & 0x0080_0000) != 0 {
+        let e2 = e + 1;
+        if e2 >= 31 {
+            return sign | 0x7BFF;
+        }
+        return sign | ((e2 as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | ((half_mant >> 13) as u16)
+}
+
+/// Convert a slice of f32 values to IEEE-754 f16 (u16) using hardware F16C when available.
+#[inline(always)]
+pub fn f32_slice_to_f16(dst: &mut [u16], src: &[f32]) {
+    let n = src.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if (n & 7) == 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
+            unsafe {
+                f32_slice_to_f16_f16c(dst, src);
+            }
+            return;
+        }
+    }
+    for i in 0..n {
+        dst[i] = f32_to_f16(src[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn f32_slice_to_f16_f16c(dst: &mut [u16], src: &[f32]) {
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        let vf = _mm256_loadu_ps(sp.add(i));
+        let vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(dp.add(i) as *mut __m128i, vh);
+        i += 8;
+    }
+}
+
 pub struct QMatI8 {
     pub rows: usize,
     pub cols: usize,
@@ -449,6 +515,135 @@ unsafe fn attn_weighted_sum_hd32_avx2(out: &mut [f32], weights: &[f32], v_head_b
         acc1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(row.add(8)), acc1);
         acc2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(row.add(16)), acc2);
         acc3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(row.add(24)), acc3);
+    }
+
+    let op = out.as_mut_ptr();
+    _mm256_storeu_ps(op, acc0);
+    _mm256_storeu_ps(op.add(8), acc1);
+    _mm256_storeu_ps(op.add(16), acc2);
+    _mm256_storeu_ps(op.add(24), acc3);
+}
+
+/// Dot product of FP32 query vector with FP16 (u16) KV/copy key vector (hardware F16C + AVX2/FMA).
+#[inline(always)]
+pub fn dot_f32_f16(a: &[f32], b_f16: &[u16]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            return unsafe { dot_f32_f16_avx2(a, b_f16) };
+        }
+    }
+    let mut sum = 0.0f32;
+    for i in 0..a.len() {
+        sum += a[i] * f16_to_f32(b_f16[i]);
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f32_f16_avx2(a: &[f32], b_f16: &[u16]) -> f32 {
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b_f16.as_ptr();
+    if n == 32 {
+        // Exact 1-cache-line unrolled fast path for head_dim == 32!
+        let b0 = _mm256_cvtph_ps(_mm_loadu_si128(bp as *const __m128i));
+        let b1 = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(8) as *const __m128i));
+        let b2 = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(16) as *const __m128i));
+        let b3 = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(24) as *const __m128i));
+        let mut acc0 = _mm256_mul_ps(_mm256_loadu_ps(ap), b0);
+        let mut acc1 = _mm256_mul_ps(_mm256_loadu_ps(ap.add(8)), b1);
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(16)), b2, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(24)), b3, acc1);
+        return hsum256_ps(_mm256_add_ps(acc0, acc1));
+    }
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let b0 = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(i) as *const __m128i));
+        let b1 = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(i + 8) as *const __m128i));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), b0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), b1, acc1);
+        i += 16;
+    }
+    let mut acc = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= n {
+        let b0 = _mm256_cvtph_ps(_mm_loadu_si128(bp.add(i) as *const __m128i));
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), b0, acc);
+        i += 8;
+    }
+    let mut sum = hsum256_ps(acc);
+    while i < n {
+        sum += *ap.add(i) * f16_to_f32(*bp.add(i));
+        i += 1;
+    }
+    sum
+}
+
+/// Weighted attention V-sum over FP16 (u16) head-major KV cache (exact 1 cache line / token for hd == 32!).
+#[inline(always)]
+pub fn attn_weighted_sum_f16(
+    out: &mut [f32],
+    weights: &[f32],
+    v_head_base: &[u16],
+    seq_end: usize,
+    hd: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hd == 32
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+        {
+            unsafe {
+                attn_weighted_sum_f16_hd32_avx2(out, weights, v_head_base, seq_end);
+            }
+            return;
+        }
+    }
+    for j in 0..hd {
+        out[j] = 0.0;
+    }
+    for t in 0..seq_end {
+        let w = weights[t];
+        let v_row = &v_head_base[t * hd..(t + 1) * hd];
+        for j in 0..hd {
+            out[j] += w * f16_to_f32(v_row[j]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn attn_weighted_sum_f16_hd32_avx2(
+    out: &mut [f32],
+    weights: &[f32],
+    v_head_base: &[u16],
+    seq_end: usize,
+) {
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+
+    let vp = v_head_base.as_ptr();
+    let wp = weights.as_ptr();
+    for t in 0..seq_end {
+        if t + 4 < seq_end {
+            _mm_prefetch(vp.add((t + 4) * 32) as *const i8, _MM_HINT_T0);
+        }
+        let wv = _mm256_set1_ps(*wp.add(t));
+        let row = vp.add(t * 32);
+        acc0 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128(row as *const __m128i)), acc0);
+        acc1 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128(row.add(8) as *const __m128i)), acc1);
+        acc2 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128(row.add(16) as *const __m128i)), acc2);
+        acc3 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128(row.add(24) as *const __m128i)), acc3);
     }
 
     let op = out.as_mut_ptr();
@@ -1711,6 +1906,36 @@ mod tests {
                 exp += weights[t] * v[t * hd + j];
             }
             assert!((out[j] - exp).abs() < 1e-4, "attn mismatch j={}: got={} exp={}", j, out[j], exp);
+        }
+    }
+
+    #[test]
+    fn test_f16_kv_kernels_exact() {
+        let seq = 48usize;
+        let hd = 32usize;
+        let q: Vec<f32> = (0..hd).map(|i| ((i as f32) * 0.23).cos() * 1.5).collect();
+        let k_f32: Vec<f32> = (0..seq * hd).map(|i| ((i as f32) * 0.17).sin() * 2.0).collect();
+        let mut k_f16 = vec![0u16; seq * hd];
+        f32_slice_to_f16(&mut k_f16, &k_f32);
+        for t in 0..seq {
+            let got = dot_f32_f16(&q, &k_f16[t * hd..(t + 1) * hd]);
+            let exp = dot_f32(&q, &k_f32[t * hd..(t + 1) * hd]);
+            assert!((got - exp).abs() < 2e-2, "dot_f32_f16 mismatch t={}: got={} exp={}", t, got, exp);
+        }
+        // Also verify copy_dim = 64 path
+        let q64: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.19).sin()).collect();
+        let k64: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.31).cos()).collect();
+        let mut k64_h = vec![0u16; 64];
+        f32_slice_to_f16(&mut k64_h, &k64);
+        assert!((dot_f32_f16(&q64, &k64_h) - dot_f32(&q64, &k64)).abs() < 2e-2);
+
+        let weights: Vec<f32> = (0..seq).map(|_t| 1.0 / (seq as f32)).collect();
+        let mut out_f16 = vec![0.0f32; hd];
+        let mut out_f32 = vec![0.0f32; hd];
+        attn_weighted_sum_f16(&mut out_f16, &weights, &k_f16, seq, hd);
+        attn_weighted_sum(&mut out_f32, &weights, &k_f32, seq, hd);
+        for j in 0..hd {
+            assert!((out_f16[j] - out_f32[j]).abs() < 5e-3, "attn_f16 mismatch j={}", j);
         }
     }
 }

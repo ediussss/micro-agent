@@ -53,14 +53,15 @@ fn cmd_chat(args: &[String]) {
     let quant_str = if model.cfg.quant_mode == 1 { "INT8" } else { "INT4-Q4_0" };
     let n_eff = model.cfg.n_effective_layers();
     let d_model = model.cfg.d_model;
+    let max_ctx = model.cfg.max_seq_len;
     let size_mb = fs::metadata(&model_path).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
     let mut rt = AgentRuntime::new(model, tok, 4, !unconstrained);
     let mut tools = ToolSuite::new(&workspace, BTreeMap::new());
     let boot_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "=== MicroAgent-RS ({}, {:.2} MB, d={} {} eff. layers | boot {:.1} ms | RSS {:.1} MB) ===",
-        quant_str, size_mb, d_model, n_eff, boot_ms, read_rss_mb()
+        "=== MicroAgent-RS ({}, {:.2} MB, d={} {}L, ctx={} FP16-KV | boot {:.1} ms | RSS {:.1} MB) ===",
+        quant_str, size_mb, d_model, n_eff, max_ctx, boot_ms, read_rss_mb()
     );
     println!("Workspace: {} | Tools: calc, python, files, memory", tools.workspace_root.display());
     println!("Type 'quit' or 'reset'.\n");
@@ -79,11 +80,12 @@ fn cmd_chat(args: &[String]) {
         if prompt.eq_ignore_ascii_case("quit") || prompt.eq_ignore_ascii_case("exit") { break; }
         if prompt.eq_ignore_ascii_case("reset") {
             tools.memory.clear();
-            println!("Memory cleared.\n");
+            rt.reset_session();
+            println!("Conversation & memory cleared.\n");
             continue;
         }
 
-        let res = rt.run(
+        let res = rt.run_chat_turn(
             prompt,
             &mut tools,
             Some(|kind: &str, text: &str| {
@@ -98,8 +100,8 @@ fn cmd_chat(args: &[String]) {
             }),
         );
         println!(
-            "  [stats] {} tok ({} fast-fwd) | model {:.1} ms ({:.0} tok/s) | total {:.1} ms | tools={}\n",
-            res.tokens_generated, res.forced_tokens, res.model_ms, res.decode_tok_per_sec, res.total_ms, res.tool_calls_made
+            "  [stats] {} tok ({} fast-fwd) | model {:.1} ms ({:.0} tok/s) | total {:.1} ms | tools={} | ctx={}/{}\n",
+            res.tokens_generated, res.forced_tokens, res.model_ms, res.decode_tok_per_sec, res.total_ms, res.tool_calls_made, rt.context_used(), max_ctx
         );
     }
 }
@@ -147,14 +149,27 @@ fn cmd_bench_speed(args: &[String]) {
     let t_boot = Instant::now();
     let model_path = get_arg(args, "--model", "checkpoints/micro_agent_i8.magent");
     let steps: usize = get_arg(args, "--steps", "256").parse().unwrap_or(256);
+    let prefill_target: usize = get_arg(args, "--prefill", "0").parse().unwrap_or(0);
     let (model, tok) = MicroAgentModel::load(&model_path).expect("Failed to load .magent model");
     let boot_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
 
     let mut cache = KVCache::new(&model.cfg);
     let mut sc = Scratch::new(&model.cfg);
-    let prompt_ids = tok.encode("<|bos|><|sys|>Tools: calc, python, files, memory.<|user|>What is 37 times 48?", true);
+    let mut prompt_ids = tok.encode("<|bos|><|sys|>Tools: calc, python, files, memory.<|user|>What is 37 times 48?", true);
+    if prefill_target > prompt_ids.len() {
+        let cap = prefill_target.min(model.cfg.max_seq_len.saturating_sub(steps + 2));
+        let pad_src = prompt_ids.clone();
+        while prompt_ids.len() < cap {
+            for &id in &pad_src {
+                if prompt_ids.len() >= cap { break; }
+                if id >= model.cfg.special_token_cutoff {
+                    prompt_ids.push(id);
+                }
+            }
+        }
+    }
 
-    // Warmup
+    // Warmup / prefill
     for (i, &tid) in prompt_ids.iter().enumerate() {
         model.forward_token(tid, &mut cache, &mut sc, i + 1 == prompt_ids.len());
     }
@@ -175,8 +190,8 @@ fn cmd_bench_speed(args: &[String]) {
     let tps = (n_decode as f64) / dt_s;
     let size_mb = fs::metadata(&model_path).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
     println!(
-        "model={} | size={:.3} MB | boot={:.2} ms | decode={} tok in {:.1} ms ({:.1} tok/s, {:.3} ms/tok) | RSS={:.2} MB",
-        model_path, size_mb, boot_ms, n_decode, dt_s * 1000.0, tps, (dt_s * 1000.0) / (n_decode as f64), read_rss_mb()
+        "model={} | size={:.3} MB | ctx={} (prefill={}) | boot={:.2} ms | decode={} tok in {:.1} ms ({:.1} tok/s, {:.3} ms/tok) | RSS={:.2} MB",
+        model_path, size_mb, model.cfg.max_seq_len, prompt_ids.len(), boot_ms, n_decode, dt_s * 1000.0, tps, (dt_s * 1000.0) / (n_decode as f64), read_rss_mb()
     );
 }
 

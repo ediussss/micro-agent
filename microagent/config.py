@@ -195,6 +195,33 @@ PRESETS: Dict[str, ModelConfig] = {
         use_mtp=True,
         use_z_loss=True,
     ),
+    # v5-EN-2K Long-Context English-Only CyberCode (~2.01M unique / 3.05M eff., +0 weight bytes!):
+    # 4x context window (512 -> 2,048 tokens) with ABF RoPE scaling (rope_theta=50,000.0) + FP16 KV cache.
+    "cpu-micro-v5-en-2k": ModelConfig(
+        name="cpu-micro-v5-en-2k",
+        vocab_size=1280,
+        max_seq_len=2048,
+        d_model=192,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=640,
+        prelude_layers=1,
+        recurrent_layers=3,
+        n_loops=2,
+        coda_layers=1,
+        rope_theta=50000.0,
+        copy_dim=64,
+        dropout=0.0,
+        ffn_type="relu2",
+        use_canon=True,
+        canon_kernel=4,
+        use_gated_attn=True,
+        use_norm_vr=True,
+        use_x0_skip=True,
+        use_depth_norm_scale=True,
+        use_mtp=True,
+        use_z_loss=True,
+    ),
     # ~11.8M unique params, 16 effective layers — single T4/RTX GPU
     "gpu-small": ModelConfig(
         name="gpu-small",

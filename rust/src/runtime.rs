@@ -51,16 +51,17 @@ impl AgentRuntime {
         max_tool_calls: usize,
         constrained: bool,
     ) -> Self {
-        let mut prefix_cache = KVCache::new(&model.cfg);
-        let work_cache = KVCache::new(&model.cfg);
-        let mut scratch = Scratch::new(&model.cfg);
-
-        // Prefill static system prefix ONCE at startup (cloned in microseconds per turn!)
+        // Prefill static system prefix ONCE at startup into a tiny compact KVCache (~32 KB instead of 4+ MB!)
         let prefix_str = format!("<|bos|><|sys|>{}", DEFAULT_SYSTEM_PROMPT);
         let prefix_ids = tok.encode(&prefix_str, true);
+        let mut prefix_cache = KVCache::with_capacity(&model.cfg, prefix_ids.len() + 4);
+        let mut work_cache = KVCache::new(&model.cfg);
+        let mut scratch = Scratch::new(&model.cfg);
+
         for &tid in &prefix_ids {
             model.forward_token(tid, &mut prefix_cache, &mut scratch, false);
         }
+        work_cache.copy_from(&prefix_cache);
 
         Self {
             model,
@@ -71,6 +72,14 @@ impl AgentRuntime {
             work_cache,
             scratch,
         }
+    }
+
+    pub fn reset_session(&mut self) {
+        self.work_cache.copy_from(&self.prefix_cache);
+    }
+
+    pub fn context_used(&self) -> usize {
+        self.work_cache.seq_len
     }
 
     fn prefill(&mut self, ids: &[usize]) {
@@ -95,6 +104,19 @@ impl AgentRuntime {
         self.run_sampled(user_prompt, tools, 0.0, 0, 0, on_event)
     }
 
+    /// Multi-turn interactive chat turn that preserves KV history across turns until the context window fills.
+    pub fn run_chat_turn<F>(
+        &mut self,
+        user_prompt: &str,
+        tools: &mut ToolSuite,
+        on_event: Option<F>,
+    ) -> AgentResult
+    where
+        F: FnMut(&str, &str),
+    {
+        self.run_internal(user_prompt, tools, 0.0, 0, 0, true, on_event)
+    }
+
     pub fn run_sampled<F>(
         &mut self,
         user_prompt: &str,
@@ -102,6 +124,22 @@ impl AgentRuntime {
         temperature: f32,
         top_k: usize,
         seed: u64,
+        on_event: Option<F>,
+    ) -> AgentResult
+    where
+        F: FnMut(&str, &str),
+    {
+        self.run_internal(user_prompt, tools, temperature, top_k, seed, false, on_event)
+    }
+
+    fn run_internal<F>(
+        &mut self,
+        user_prompt: &str,
+        tools: &mut ToolSuite,
+        temperature: f32,
+        top_k: usize,
+        seed: u64,
+        keep_history: bool,
         mut on_event: Option<F>,
     ) -> AgentResult
     where
@@ -111,11 +149,15 @@ impl AgentRuntime {
         let mut model_ns: u128 = 0;
         let mut rng_state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
 
-        // Clone static prefix KV-cache with ZERO heap allocations!
-        self.work_cache.copy_from(&self.prefix_cache);
-
         let user_text = format!("<|user|>{}", user_prompt.trim());
         let user_ids = self.tok.encode(&user_text, true);
+        let max_len = self.model.cfg.max_seq_len;
+
+        // Reset to static prefix unless preserving multi-turn chat history (and enough room remains)
+        if !keep_history || self.work_cache.seq_len + user_ids.len() + 96 >= max_len {
+            self.work_cache.copy_from(&self.prefix_cache);
+        }
+
         let t0 = Instant::now();
         self.prefill(&user_ids);
         model_ns += t0.elapsed().as_nanos();
@@ -129,7 +171,6 @@ impl AgentRuntime {
         let obs_id = self.tok.token_id("<|obs|>");
         let user_id = self.tok.token_id("<|user|>");
 
-        let max_len = self.model.cfg.max_seq_len;
         let mut steps: Vec<AgentStep> = Vec::new();
         let mut turn_ids: Vec<usize> = user_ids;
         let mut tokens_generated = 0usize;
@@ -138,10 +179,13 @@ impl AgentRuntime {
         let mut final_answer = String::new();
         let mut tool_calls_made = 0usize;
 
+        let max_seg_cap = if max_len >= 1024 { 512usize } else { 320usize };
+        let max_ans_cap = if max_len >= 1024 { 480usize } else { 300usize };
+
         for _ in 0..(self.max_tool_calls + 2) {
             let mut seg_ids: Vec<usize> = Vec::new();
-            let step_budget = 320usize.min(max_len.saturating_sub(self.work_cache.seq_len + 4)).max(16);
-            fsm.max_ans_tokens = 300usize.min(step_budget.saturating_sub(36).max(8));
+            let step_budget = max_seg_cap.min(max_len.saturating_sub(self.work_cache.seq_len + 4)).max(16);
+            fsm.max_ans_tokens = max_ans_cap.min(step_budget.saturating_sub(36).max(8));
             let mut stopped_on: Option<usize> = None;
 
             while seg_ids.len() < step_budget && self.work_cache.seq_len < max_len - 2 {
