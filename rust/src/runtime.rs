@@ -124,7 +124,7 @@ impl AgentRuntime {
 
         for _ in 0..(self.max_tool_calls + 2) {
             let mut seg_ids: Vec<usize> = Vec::new();
-            let step_budget = 192usize.min(max_len.saturating_sub(self.work_cache.seq_len + 4)).max(16);
+            let step_budget = 256usize.min(max_len.saturating_sub(self.work_cache.seq_len + 4)).max(16);
             let mut stopped_on: Option<usize> = None;
 
             while seg_ids.len() < step_budget && self.work_cache.seq_len < max_len - 2 {
@@ -151,31 +151,37 @@ impl AgentRuntime {
                     }
                 }
 
-                // Greedy argmax with FSM mask + lightweight anti-loop guard
-                let mut block_tok: Option<usize> = None;
-                if seg_ids.len() >= 3 {
-                    let lt = seg_ids[seg_ids.len() - 1];
-                    if seg_ids[seg_ids.len() - 2] == lt && seg_ids[seg_ids.len() - 3] == lt {
+                // Greedy argmax with FSM mask + general n-gram (1..8) anti-loop guard
+                let mut blocked_toks = [usize::MAX; 8];
+                let mut n_blocked = 0usize;
+                let sl = seg_ids.len();
+                // 1) Block 3x single-token repeats (except digits & spaces for indentation/numbers)
+                if sl >= 3 {
+                    let lt = seg_ids[sl - 1];
+                    if seg_ids[sl - 2] == lt && seg_ids[sl - 3] == lt {
                         let b = self.tok.token_bytes(lt);
                         let is_dig_sp = !b.is_empty() && b.iter().all(|&c| c.is_ascii_digit() || c == b' ');
                         if !is_dig_sp {
-                            block_tok = Some(lt);
+                            blocked_toks[n_blocked] = lt;
+                            n_blocked += 1;
                         }
                     }
                 }
-                let mut block_cyc: Option<usize> = None;
-                let sl = seg_ids.len();
-                if sl >= 6
-                    && seg_ids[sl - 2] == seg_ids[sl - 4]
-                    && seg_ids[sl - 1] == seg_ids[sl - 3]
-                    && seg_ids[sl - 4] == seg_ids[sl - 6]
-                    && seg_ids[sl - 3] == seg_ids[sl - 5]
-                {
-                    let ct = seg_ids[sl - 2];
-                    let b = self.tok.token_bytes(ct);
-                    let is_dig_sp = !b.is_empty() && b.iter().all(|&c| c.is_ascii_digit() || c == b' ');
-                    if !is_dig_sp {
-                        block_cyc = Some(ct);
+                // 2) Block 3x repeating n-gram cycles for n = 2..8 (prevents phrase loops like "of the sky of the sky"!)
+                for n in 2..=8usize {
+                    if sl >= n * 2 && n_blocked < 8 {
+                        let a = &seg_ids[sl - n..sl];
+                        let b = &seg_ids[sl - 2 * n..sl - n];
+                        if a == b {
+                            // If this n-gram already repeated twice back-to-back, block starting a 3rd repetition!
+                            let cand = a[0];
+                            let bytes = self.tok.token_bytes(cand);
+                            let is_dig_sp = !bytes.is_empty() && bytes.iter().all(|&c| c.is_ascii_digit() || c == b' ');
+                            if !is_dig_sp {
+                                blocked_toks[n_blocked] = cand;
+                                n_blocked += 1;
+                            }
+                        }
                     }
                 }
 
@@ -185,7 +191,14 @@ impl AgentRuntime {
                     if self.constrained && !fsm.is_allowed(tid) {
                         continue;
                     }
-                    if block_tok == Some(tid) || block_cyc == Some(tid) {
+                    let mut is_blk = false;
+                    for bi in 0..n_blocked {
+                        if blocked_toks[bi] == tid {
+                            is_blk = true;
+                            break;
+                        }
+                    }
+                    if is_blk {
                         continue;
                     }
                     if val > best_val {

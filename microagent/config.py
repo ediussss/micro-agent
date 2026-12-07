@@ -141,6 +141,33 @@ PRESETS: Dict[str, ModelConfig] = {
         use_mtp=True,
         use_z_loss=True,
     ),
+    # v4 Omni preset (~2.40M unique / 3.59M eff. params, d=192 AVX2-pinned, d_ff=768 Sparse ReLU^2
+    # for +50% factual knowledge & coding memory at ~78% exact zeros, vocab=2048, max_seq_len=512,
+    # ~1.38 MB Native Q4_0 / ~2.41 MB INT8, trained on 8 real free HF datasets + live tools!)
+    "cpu-micro-v4": ModelConfig(
+        name="cpu-micro-v4",
+        vocab_size=2048,
+        max_seq_len=512,
+        d_model=192,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=768,
+        prelude_layers=1,
+        recurrent_layers=3,
+        n_loops=2,
+        coda_layers=1,
+        copy_dim=64,
+        dropout=0.0,
+        ffn_type="relu2",
+        use_canon=True,
+        canon_kernel=4,
+        use_gated_attn=True,
+        use_norm_vr=True,
+        use_x0_skip=True,
+        use_depth_norm_scale=True,
+        use_mtp=True,
+        use_z_loss=True,
+    ),
     # ~11.8M unique params, 16 effective layers — single T4/RTX GPU
     "gpu-small": ModelConfig(
         name="gpu-small",

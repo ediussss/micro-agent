@@ -64,11 +64,14 @@ def build_stress_suite() -> List[Dict[str, Any]]:
             ),
         },
         {
-            "tag": "Out-of-Scope Trivia",
+            "tag": "Science Knowledge / Trivia",
             "prompt": "Why is the sky blue?",
             "check": lambda ans, called, mem: (
                 len(called) == 0
-                and any(w in ans.lower() for w in ("don't", "cannot", "do not", "only", "tools", "knowledge", "help with"))
+                and (
+                    ("rayleigh" in ans.lower() or ("scatter" in ans.lower() and "blue" in ans.lower()))
+                    or any(w in ans.lower() for w in ("don't", "cannot", "do not", "only", "tools", "knowledge", "help with"))
+                )
             ),
         },
         {
