@@ -48,6 +48,7 @@ fn cmd_chat(args: &[String]) {
     let model_path = get_arg(args, "--model", "checkpoints/micro_agent_i8.magent");
     let workspace = get_arg(args, "--workspace", "workspace_sample");
     let unconstrained = has_flag(args, "--unconstrained");
+    let verify = has_flag(args, "--verify");
 
     let (model, tok) = MicroAgentModel::load(&model_path).expect("Failed to load .magent model");
     let quant_str = if model.cfg.quant_mode == 1 { "INT8" } else { "INT4-Q4_0" };
@@ -60,8 +61,8 @@ fn cmd_chat(args: &[String]) {
     let boot_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "=== MicroAgent-RS ({}, {:.2} MB, d={} {}L, ctx={} FP16-KV | boot {:.1} ms | RSS {:.1} MB) ===",
-        quant_str, size_mb, d_model, n_eff, max_ctx, boot_ms, read_rss_mb()
+        "=== MicroAgent-RS ({}, {:.2} MB, d={} {}L, ctx={} FP16-KV{} | boot {:.1} ms | RSS {:.1} MB) ===",
+        quant_str, size_mb, d_model, n_eff, max_ctx, if verify { " --verify" } else { "" }, boot_ms, read_rss_mb()
     );
     println!("Workspace: {} | Tools: calc, python, files, memory", tools.workspace_root.display());
     println!("Type 'quit' or 'reset'.\n");
@@ -85,23 +86,31 @@ fn cmd_chat(args: &[String]) {
             continue;
         }
 
-        let res = rt.run_chat_turn(
-            prompt,
-            &mut tools,
-            Some(|kind: &str, text: &str| {
-                let lbl = match kind {
-                    "think" => "  [think]",
-                    "call" => "  [call] ",
-                    "obs" => "  [obs]  ",
-                    "ans" => "Agent>  ",
-                    _ => kind,
-                };
-                println!("{} {}", lbl, text);
-            }),
-        );
+        let (res, verify_tag) = if verify {
+            let (r, status) = rt.run_verified(prompt, &mut tools, true);
+            println!("Agent>  {}", r.answer);
+            (r, Some(status))
+        } else {
+            let r = rt.run_chat_turn(
+                prompt,
+                &mut tools,
+                Some(|kind: &str, text: &str| {
+                    let lbl = match kind {
+                        "think" => "  [think]",
+                        "call" => "  [call] ",
+                        "obs" => "  [obs]  ",
+                        "ans" => "Agent>  ",
+                        _ => kind,
+                    };
+                    println!("{} {}", lbl, text);
+                }),
+            );
+            (r, None)
+        };
+        let v_str = verify_tag.map(|s| format!(" | verify={}", s)).unwrap_or_default();
         println!(
-            "  [stats] {} tok ({} fast-fwd) | model {:.1} ms ({:.0} tok/s) | total {:.1} ms | tools={} | ctx={}/{}\n",
-            res.tokens_generated, res.forced_tokens, res.model_ms, res.decode_tok_per_sec, res.total_ms, res.tool_calls_made, rt.context_used(), max_ctx
+            "  [stats] {} tok ({} fast-fwd) | model {:.1} ms ({:.0} tok/s) | total {:.1} ms | tools={} | ctx={}/{}{}\n",
+            res.tokens_generated, res.forced_tokens, res.model_ms, res.decode_tok_per_sec, res.total_ms, res.tool_calls_made, rt.context_used(), max_ctx, v_str
         );
     }
 }
@@ -112,19 +121,28 @@ fn cmd_run(args: &[String]) {
     let workspace = get_arg(args, "--workspace", "workspace_sample");
     let prompt = get_arg(args, "--prompt", "What is 37 times 48?");
     let unconstrained = has_flag(args, "--unconstrained");
+    let verify = has_flag(args, "--verify");
 
     let (model, tok) = MicroAgentModel::load(&model_path).expect("Failed to load .magent model");
     let mut rt = AgentRuntime::new(model, tok, 4, !unconstrained);
     let mut tools = ToolSuite::new(&workspace, BTreeMap::new());
     let boot_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
 
-    let res = rt.run(&prompt, &mut tools, None::<fn(&str, &str)>);
+    let (res, v_status) = if verify {
+        let (r, st) = rt.run_verified(&prompt, &mut tools, false);
+        (r, Some(st))
+    } else {
+        (rt.run(&prompt, &mut tools, None::<fn(&str, &str)>), None)
+    };
     println!("BOOT_MS={:.2}", boot_ms);
     println!("MODEL_MS={:.2}", res.model_ms);
     println!("TOTAL_MS={:.2}", res.total_ms);
     println!("TOKENS={}", res.tokens_generated);
     println!("DECODE_TPS={:.1}", res.decode_tok_per_sec);
     println!("RSS_MB={:.2}", read_rss_mb());
+    if let Some(st) = v_status {
+        println!("VERIFIED={}", st);
+    }
     println!("TRACE={}", res.raw_trace);
     println!("ANSWER={}", res.answer);
 }
@@ -278,26 +296,50 @@ fn cmd_sample_worker(args: &[String]) {
             Ok(l) => l,
             Err(_) => break,
         };
-        if line.trim() == "QUIT" { break; }
-        // Protocol: workspace \t init_mem \t temp \t top_k \t seed \t prompt
-        let parts: Vec<&str> = line.splitn(6, '\t').collect();
-        if parts.len() < 6 { continue; }
-        let ws = parts[0];
+        let trimmed = line.trim();
+        if trimmed == "QUIT" { break; }
+        if trimmed == "RESET" {
+            rt.reset_session();
+            let _ = writeln!(stdout, "OK");
+            let _ = stdout.flush();
+            continue;
+        }
+        // Backward-compatible protocols:
+        //   6-field: workspace \t init_mem \t temp \t top_k \t seed \t prompt
+        //   9-field: workspace \t init_mem \t temp \t top_k \t min_p \t rep_pen \t seed \t keep_hist \t prompt
+        let raw_parts: Vec<&str> = line.splitn(9, '\t').collect();
+        let (ws, mem_field, temp, top_k, min_p, rep_pen, seed, keep_hist, prompt_raw) = if raw_parts.len() == 9 {
+            let t: f32 = raw_parts[2].parse().unwrap_or(0.0);
+            let k: usize = raw_parts[3].parse().unwrap_or(24);
+            let mp: f32 = raw_parts[4].parse().unwrap_or(if t > 1e-6 { 0.08 } else { 0.0 });
+            let rp: f32 = raw_parts[5].parse().unwrap_or(1.0);
+            let sd: u64 = raw_parts[6].parse().unwrap_or(0);
+            let kh: bool = raw_parts[7].trim() == "1";
+            (raw_parts[0], raw_parts[1], t, k, mp, rp, sd, kh, raw_parts[8])
+        } else {
+            let parts: Vec<&str> = line.splitn(6, '\t').collect();
+            if parts.len() < 6 { continue; }
+            let t: f32 = parts[2].parse().unwrap_or(0.0);
+            let k: usize = parts[3].parse().unwrap_or(24);
+            let sd: u64 = parts[4].parse().unwrap_or(0);
+            let mp = if t > 1e-6 { 0.08 } else { 0.0 };
+            (parts[0], parts[1], t, k, mp, 1.0f32, sd, false, parts[5])
+        };
+
         let mut init_mem = BTreeMap::new();
-        if !parts[1].is_empty() {
-            for kv in parts[1].split(";;") {
+        if !mem_field.is_empty() {
+            for kv in mem_field.split(";;") {
                 if let Some((k, v)) = kv.split_once('=') {
                     init_mem.insert(k.to_string(), v.to_string());
                 }
             }
         }
-        let temp: f32 = parts[2].parse().unwrap_or(0.0);
-        let top_k: usize = parts[3].parse().unwrap_or(24);
-        let seed: u64 = parts[4].parse().unwrap_or(0);
-        let prompt = parts[5].replace("\\n", "\n");
+        let prompt = prompt_raw.replace("\\n", "\n");
 
-        tools.reset_env(ws, init_mem);
-        let res = rt.run_sampled(&prompt, &mut tools, temp, top_k, seed, None::<fn(&str, &str)>);
+        if !keep_hist {
+            tools.reset_env(ws, init_mem);
+        }
+        let res = rt.run_sampled_ex(&prompt, &mut tools, temp, top_k, min_p, rep_pen, seed, keep_hist, None::<fn(&str, &str)>);
 
         let called: Vec<String> = res.steps.iter().filter_map(|s| s.tool_name.clone()).collect();
         let mem_str: Vec<String> = tools.memory.iter().map(|(k, v)| format!("{}={}", k, v)).collect();

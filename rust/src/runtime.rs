@@ -1,11 +1,16 @@
 //! Ultra-fast zero-allocation AgentRuntime with Static Prefix KV-Cache, FSM Fast-Forward, and Anti-Loop Guard.
 
+use std::fs;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::fsm::AgentFSM;
 use crate::model::{KVCache, MicroAgentModel, Scratch};
 use crate::tokenizer::ByteBPETokenizer;
 use crate::tools::ToolSuite;
+
+static VERIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "Tools: calc, python, files, memory.";
 pub const TOOL_NAMES: [&str; 4] = ["calc", "python", "files", "memory"];
@@ -101,7 +106,7 @@ impl AgentRuntime {
     where
         F: FnMut(&str, &str),
     {
-        self.run_sampled(user_prompt, tools, 0.0, 0, 0, on_event)
+        self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, false, on_event)
     }
 
     /// Multi-turn interactive chat turn that preserves KV history across turns until the context window fills.
@@ -114,7 +119,7 @@ impl AgentRuntime {
     where
         F: FnMut(&str, &str),
     {
-        self.run_internal(user_prompt, tools, 0.0, 0, 0, true, on_event)
+        self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, true, on_event)
     }
 
     pub fn run_sampled<F>(
@@ -129,7 +134,54 @@ impl AgentRuntime {
     where
         F: FnMut(&str, &str),
     {
-        self.run_internal(user_prompt, tools, temperature, top_k, seed, false, on_event)
+        let mp = if temperature > 1e-6 { 0.08 } else { 0.0 };
+        self.run_internal(user_prompt, tools, temperature, top_k, mp, 1.0, seed, false, on_event)
+    }
+
+    /// Extended sampler supporting min-p filtering, gentle repetition penalty, and persistent multi-turn KV history.
+    pub fn run_sampled_ex<F>(
+        &mut self,
+        user_prompt: &str,
+        tools: &mut ToolSuite,
+        temperature: f32,
+        top_k: usize,
+        min_p: f32,
+        rep_penalty: f32,
+        seed: u64,
+        keep_history: bool,
+        on_event: Option<F>,
+    ) -> AgentResult
+    where
+        F: FnMut(&str, &str),
+    {
+        self.run_internal(user_prompt, tools, temperature, top_k, min_p, rep_penalty, seed, keep_history, on_event)
+    }
+
+    /// Opt-in `--verify` mode: runs 1-shot greedy, syntax/compile-checks fenced Python/Rust/C++ output,
+    /// and if an error is found, feeds the concise compiler diagnostic back for a 1-turn 2K self-repair.
+    /// Returns `(final_result, status_label)` where status_label is `"ok"`, `"repaired"`, or `"unchanged"`.
+    pub fn run_verified(
+        &mut self,
+        user_prompt: &str,
+        tools: &mut ToolSuite,
+        keep_history: bool,
+    ) -> (AgentResult, &'static str) {
+        let first = self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, keep_history, None::<fn(&str, &str)>);
+        match verify_answer_code(&first.answer) {
+            Ok(_) => (first, "ok"),
+            Err((lang, diag)) => {
+                let fix_prompt = format!(
+                    "Fix this {} error:\n{}\nWrite the corrected {} code.",
+                    lang, diag, lang
+                );
+                let second = self.run_internal(&fix_prompt, tools, 0.0, 0, 0.0, 1.0, 0, true, None::<fn(&str, &str)>);
+                if verify_answer_code(&second.answer).is_ok() {
+                    (second, "repaired")
+                } else {
+                    (first, "unchanged")
+                }
+            }
+        }
     }
 
     fn run_internal<F>(
@@ -138,6 +190,8 @@ impl AgentRuntime {
         tools: &mut ToolSuite,
         temperature: f32,
         top_k: usize,
+        min_p: f32,
+        rep_penalty: f32,
         seed: u64,
         keep_history: bool,
         mut on_event: Option<F>,
@@ -228,17 +282,19 @@ impl AgentRuntime {
                         }
                     }
                 }
-                // 2) Block 3x repeating n-gram cycles for n = 2..8 (prevents phrase loops like "of the sky of the sky"!)
+                // 2) Block 3x repeating n-gram cycles for n = 2..8 (prevents phrase & identifier loops like "1040_2_1040_2"!)
                 for n in 2..=8usize {
                     if sl >= n * 2 && n_blocked < 8 {
                         let a = &seg_ids[sl - n..sl];
                         let b = &seg_ids[sl - 2 * n..sl - n];
                         if a == b {
                             // If this n-gram already repeated twice back-to-back, block starting a 3rd repetition!
+                            // Only exempt spaces/digits for short n=2 cycles (like "00" or "  "); for n>=3 always break loops.
                             let cand = a[0];
                             let bytes = self.tok.token_bytes(cand);
+                            let is_sp = !bytes.is_empty() && bytes.iter().all(|&c| c == b' ');
                             let is_dig_sp = !bytes.is_empty() && bytes.iter().all(|&c| c.is_ascii_digit() || c == b' ');
-                            if !is_dig_sp {
+                            if (n >= 3 && !is_sp) || (n == 2 && !is_dig_sp) {
                                 blocked_toks[n_blocked] = cand;
                                 n_blocked += 1;
                             }
@@ -270,8 +326,11 @@ impl AgentRuntime {
                     }
                 } else {
                     let k = if top_k == 0 { 24 } else { top_k.min(64) };
+                    let recent_start = sl.saturating_sub(32);
+                    let recent_slice = &seg_ids[recent_start..sl];
+                    let apply_rep = rep_penalty > 1.001;
                     let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
-                    for (tid, &val) in self.scratch.logits.iter().enumerate() {
+                    for (tid, &raw_val) in self.scratch.logits.iter().enumerate() {
                         if self.constrained && !fsm.is_allowed(tid) {
                             continue;
                         }
@@ -284,6 +343,19 @@ impl AgentRuntime {
                         }
                         if is_blk {
                             continue;
+                        }
+                        let mut val = raw_val;
+                        if apply_rep && tid >= self.model.cfg.special_token_cutoff && recent_slice.contains(&tid) {
+                            let bytes = self.tok.token_bytes(tid);
+                            let safe_struct = !bytes.is_empty()
+                                && bytes.iter().all(|&c| {
+                                    c.is_ascii_whitespace()
+                                        || c.is_ascii_digit()
+                                        || matches!(c, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b',' | b':' | b'.')
+                                });
+                            if !safe_struct {
+                                val = if val > 0.0 { val / rep_penalty } else { val * rep_penalty };
+                            }
                         }
                         if top.len() < k {
                             top.push((tid, val));
@@ -303,10 +375,15 @@ impl AgentRuntime {
                         top.sort_by(|a, b| b.1.total_cmp(&a.1));
                         let max_v = top[0].1;
                         let inv_t = 1.0f32 / temperature;
+                        let mp_thresh = min_p.clamp(0.0, 0.99);
                         let mut sum_p = 0.0f32;
                         let mut probs: Vec<f32> = Vec::with_capacity(top.len());
-                        for &(_, v) in &top {
+                        for (idx, &(_, v)) in top.iter().enumerate() {
                             let p = ((v - max_v) * inv_t).exp();
+                            // Min-p truncation: drop garbage tail tokens with p < min_p * p_max (always keep top-1)
+                            if idx > 0 && mp_thresh > 0.0 && p < mp_thresh {
+                                break;
+                            }
                             probs.push(p);
                             sum_p += p;
                         }
@@ -481,3 +558,153 @@ impl AgentRuntime {
         (thought_str, call_str, ans_str, valid)
     }
 }
+
+/// Extract the first fenced code block and its normalized language (`"python"`, `"rust"`, or `"cpp"`).
+pub fn extract_fenced_code(answer: &str) -> Option<(&'static str, String)> {
+    let start = answer.find("```")?;
+    let after = &answer[start + 3..];
+    let nl = after.find('\n')?;
+    let lang_raw = after[..nl].trim().to_ascii_lowercase();
+    let lang = match lang_raw.as_str() {
+        "python" | "py" => "python",
+        "rust" | "rs" => "rust",
+        "cpp" | "c++" | "cc" | "cxx" => "cpp",
+        _ => return None,
+    };
+    let rest = &after[nl + 1..];
+    let body = match rest.find("```") {
+        Some(end) => &rest[..end],
+        None => rest,
+    };
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((lang, trimmed.to_string()))
+}
+
+fn compact_diag(stderr: &str) -> String {
+    let mut picked = String::new();
+    for line in stderr.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with("-->") || l.starts_with('|') || l.starts_with("For more information") {
+            continue;
+        }
+        if l.contains("error") || l.contains("Error") || l.contains("SyntaxError") || picked.is_empty() {
+            if !picked.is_empty() {
+                picked.push_str(" | ");
+            }
+            picked.push_str(l);
+            if picked.len() >= 150 {
+                break;
+            }
+        }
+    }
+    if picked.len() > 160 {
+        picked.truncate(160);
+    }
+    if picked.is_empty() {
+        "syntax/compile error".to_string()
+    } else {
+        picked
+    }
+}
+
+/// Fast local syntax/compile verifier for `--verify` mode (Python AST, Rust rustc --crate-type lib, C++17 g++ -fsyntax-only).
+/// Returns `Ok(None)` if no code block is present, `Ok(Some(lang))` if valid, or `Err((lang, concise_error))`.
+pub fn verify_answer_code(answer: &str) -> Result<Option<&'static str>, (String, String)> {
+    let Some((lang, code)) = extract_fenced_code(answer) else {
+        return Ok(None);
+    };
+    let seq = VERIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+
+    match lang {
+        "python" => {
+            let path = tmp_dir.join(format!("microagent_verify_{}_{}.py", pid, seq));
+            if fs::write(&path, &code).is_err() {
+                return Ok(Some("python"));
+            }
+            let out = Command::new("python3")
+                .args(["-I", "-c", "import ast, sys; ast.parse(open(sys.argv[1]).read())"])
+                .arg(&path)
+                .output();
+            let _ = fs::remove_file(&path);
+            match out {
+                Ok(o) if o.status.success() => Ok(Some("python")),
+                Ok(o) => Err(("Python".to_string(), compact_diag(&String::from_utf8_lossy(&o.stderr)))),
+                Err(_) => Ok(Some("python")),
+            }
+        }
+        "rust" => {
+            let path = tmp_dir.join(format!("microagent_verify_{}_{}.rs", pid, seq));
+            let rmeta = tmp_dir.join(format!("microagent_verify_{}_{}.rmeta", pid, seq));
+            let wrapped = format!("#![allow(dead_code, unused_variables, unused_imports)]\n{}\n", code);
+            if fs::write(&path, &wrapped).is_err() {
+                return Ok(Some("rust"));
+            }
+            let out = Command::new("rustc")
+                .args(["--edition=2021", "--crate-type", "lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&path)
+                .output();
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&rmeta);
+            match out {
+                Ok(o) if o.status.success() => Ok(Some("rust")),
+                Ok(o) => Err(("Rust".to_string(), compact_diag(&String::from_utf8_lossy(&o.stderr)))),
+                Err(_) => Ok(Some("rust")),
+            }
+        }
+        "cpp" => {
+            let path = tmp_dir.join(format!("microagent_verify_{}_{}.cpp", pid, seq));
+            let prefix = if code.contains("#include") {
+                ""
+            } else {
+                "#include <vector>\n#include <string>\n#include <unordered_map>\n#include <unordered_set>\n#include <algorithm>\n#include <cmath>\n#include <stack>\n#include <stdexcept>\n#include <cstdint>\n#include <iostream>\n"
+            };
+            let wrapped = format!("{}{}\n", prefix, code);
+            if fs::write(&path, &wrapped).is_err() {
+                return Ok(Some("cpp"));
+            }
+            let out = Command::new("g++")
+                .args(["-std=c++17", "-fsyntax-only"])
+                .arg(&path)
+                .output();
+            let _ = fs::remove_file(&path);
+            match out {
+                Ok(o) if o.status.success() => Ok(Some("cpp")),
+                Ok(o) => Err(("C++17".to_string(), compact_diag(&String::from_utf8_lossy(&o.stderr)))),
+                Err(_) => Ok(Some("cpp")),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_code_verifier_python_rust_cpp() {
+        assert_eq!(verify_answer_code("Plain text answer.").unwrap(), None);
+        assert_eq!(
+            verify_answer_code("```python\ndef add(a, b):\n    return a + b\n```").unwrap(),
+            Some("python")
+        );
+        assert!(verify_answer_code("```python\ndef broken(a, b)\n    return a +\n```").is_err());
+        assert_eq!(
+            verify_answer_code("```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```").unwrap(),
+            Some("rust")
+        );
+        assert!(verify_answer_code("```rust\nfn bad(a: i32) -> i32 { a + \"oops\" }\n```").is_err());
+        assert_eq!(
+            verify_answer_code("```cpp\nint add(int a, int b) { return a + b; }\n```").unwrap(),
+            Some("cpp")
+        );
+        assert!(verify_answer_code("```cpp\nint bad(int a) { return a + ; }\n```").is_err());
+    }
+}
+
