@@ -389,7 +389,8 @@ impl MicroAgentModel {
             let b = read_u32(&mut r)? as usize;
             merges.push((a, b));
         }
-        let tokenizer = ByteBPETokenizer::new(special_tokens, merges);
+        let ascii_only = vocab_size == n_special + crate::tokenizer::ASCII_BASE_LEN + n_merges;
+        let tokenizer = ByteBPETokenizer::new(special_tokens, merges, ascii_only);
 
         let tok_emb = read_qmat(&mut r, quant_mode)?;
 

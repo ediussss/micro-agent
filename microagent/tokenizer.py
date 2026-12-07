@@ -30,13 +30,40 @@ PRETOKEN_RE = re.compile(
 )
 
 
+# Pure English + Code printable ASCII-97 base alphabet (strips all 128 non-English UTF-8
+# high bytes 0x80..0xFF and all 31 non-printable control bytes except \t and \n -> saves 159 dead slots!)
+ASCII_BASE_BYTES: List[int] = [9, 10] + list(range(32, 127))
+
+_ASCII_NORM_TABLE = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u00a0": " ",
+        "\r": "\n",
+    }
+)
+
+
+def normalize_english_ascii(text: str) -> str:
+    """Deterministically normalize typographic punctuation and strip all non-English/non-ASCII chars."""
+    s = text.replace("\r\n", "\n").translate(_ASCII_NORM_TABLE)
+    return "".join(ch for ch in s if ch in "\t\n" or (32 <= ord(ch) <= 126))
+
+
 class ByteBPETokenizer:
-    """Compact lossless Byte-Level BPE tokenizer built from scratch in pure Python."""
+    """Compact lossless Byte-Level or English-Only ASCII-97 BPE tokenizer built from scratch in pure Python."""
 
     def __init__(
         self,
         merges: Optional[List[Tuple[int, int]]] = None,
         special_tokens: Optional[List[str]] = None,
+        ascii_only: bool = False,
     ):
         self.special_tokens: List[str] = list(special_tokens or SPECIAL_TOKENS)
         self.special_to_id: Dict[str, int] = {
@@ -46,6 +73,12 @@ class ByteBPETokenizer:
             i: tok for i, tok in enumerate(self.special_tokens)
         }
         self.byte_offset: int = len(self.special_tokens)
+        self.ascii_only: bool = bool(ascii_only)
+        self.base_bytes: List[int] = list(ASCII_BASE_BYTES) if self.ascii_only else list(range(256))
+        self.base_vocab_size: int = len(self.base_bytes)
+        self.byte_to_tid: Dict[int, int] = {
+            b: self.byte_offset + idx for idx, b in enumerate(self.base_bytes)
+        }
 
         # Build regex matching any special token literally
         escaped = [re.escape(t) for t in self.special_tokens]
@@ -56,9 +89,9 @@ class ByteBPETokenizer:
         self.merge_map: Dict[Tuple[int, int], int] = {}
         self.merge_rank: Dict[Tuple[int, int], int] = {}
 
-        # Vocabulary byte lookup: token_id -> bytes (for byte & merged tokens)
+        # Vocabulary byte lookup: token_id -> bytes (for base & merged tokens)
         self.vocab_bytes: Dict[int, bytes] = {
-            self.byte_offset + b: bytes([b]) for b in range(256)
+            self.byte_offset + idx: bytes([b]) for idx, b in enumerate(self.base_bytes)
         }
 
         # Small LRU-style cache for frequent pre-token chunks during encode
@@ -69,7 +102,7 @@ class ByteBPETokenizer:
 
     @property
     def vocab_size(self) -> int:
-        return self.byte_offset + 256 + len(self.merges)
+        return self.byte_offset + self.base_vocab_size + len(self.merges)
 
     @property
     def pad_id(self) -> int:
@@ -90,8 +123,10 @@ class ByteBPETokenizer:
         self.merges = []
         self.merge_map = {}
         self.merge_rank = {}
-        self.vocab_bytes = {self.byte_offset + b: bytes([b]) for b in range(256)}
-        next_id = self.byte_offset + 256
+        self.vocab_bytes = {
+            self.byte_offset + idx: bytes([b]) for idx, b in enumerate(self.base_bytes)
+        }
+        next_id = self.byte_offset + self.base_vocab_size
         for rank, (a, b) in enumerate(merges):
             pair = (int(a), int(b))
             self.merges.append(pair)
@@ -103,7 +138,7 @@ class ByteBPETokenizer:
 
     def train(self, texts: List[str], vocab_size: int = 1536, verbose: bool = True) -> None:
         """Train BPE merges using an incremental inverted-index word frequency table."""
-        min_vocab = self.byte_offset + 256
+        min_vocab = self.byte_offset + self.base_vocab_size
         if vocab_size < min_vocab:
             raise ValueError(f"vocab_size must be >= {min_vocab}, got {vocab_size}")
         num_merges = vocab_size - min_vocab
@@ -115,13 +150,16 @@ class ByteBPETokenizer:
             for part in parts:
                 if not part or part in self.special_to_id:
                     continue
+                if self.ascii_only:
+                    part = normalize_english_ascii(part)
                 for piece in PRETOKEN_RE.findall(part):
                     raw = piece.encode("utf-8")
                     if len(raw) <= 1:
                         # Single-byte tokens (including all ASCII digits '0'-'9') never merge
                         continue
-                    ids = tuple(self.byte_offset + b for b in raw)
-                    chunk_counts[ids] += 1
+                    ids = tuple(self.byte_to_tid[b] for b in raw if b in self.byte_to_tid)
+                    if len(ids) > 1:
+                        chunk_counts[ids] += 1
 
         words: List[List[int]] = [list(w) for w in chunk_counts.keys()]
         freqs: List[int] = list(chunk_counts.values())
@@ -138,7 +176,7 @@ class ByteBPETokenizer:
                 pair_to_words[p].add(idx)
 
         learned_merges: List[Tuple[int, int]] = []
-        next_id = self.byte_offset + 256
+        next_id = self.byte_offset + self.base_vocab_size
 
         for step in range(num_merges):
             if not pair_counts:
@@ -202,7 +240,7 @@ class ByteBPETokenizer:
         if cached is not None:
             return cached
 
-        ids = [self.byte_offset + b for b in raw]
+        ids = [self.byte_to_tid[b] for b in raw if b in self.byte_to_tid]
         if len(ids) <= 1 or not self.merge_rank:
             res = tuple(ids)
             if len(self._chunk_cache) < 32768:
@@ -248,10 +286,14 @@ class ByteBPETokenizer:
             if allow_special and part in self.special_to_id:
                 out.append(self.special_to_id[part])
                 continue
+            if self.ascii_only:
+                part = normalize_english_ascii(part)
             for piece in PRETOKEN_RE.findall(part):
                 raw = piece.encode("utf-8")
                 if len(raw) == 1:
-                    out.append(self.byte_offset + raw[0])
+                    tid = self.byte_to_tid.get(raw[0])
+                    if tid is not None:
+                        out.append(tid)
                 else:
                     out.extend(self._encode_chunk(raw))
         return out
@@ -287,6 +329,7 @@ class ByteBPETokenizer:
             "special_tokens": self.special_tokens,
             "merges": [[a, b] for a, b in self.merges],
             "vocab_size": self.vocab_size,
+            "ascii_only": self.ascii_only,
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -296,4 +339,8 @@ class ByteBPETokenizer:
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
         merges = [(int(a), int(b)) for a, b in payload["merges"]]
-        return cls(merges=merges, special_tokens=payload["special_tokens"])
+        return cls(
+            merges=merges,
+            special_tokens=payload["special_tokens"],
+            ascii_only=bool(payload.get("ascii_only", False)),
+        )

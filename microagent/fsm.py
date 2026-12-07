@@ -32,7 +32,7 @@ class AgentFSM:
         max_tool_calls: int = 4,
         max_think_tokens: int = 24,
         max_call_tokens: int = 128,
-        max_ans_tokens: int = 240,
+        max_ans_tokens: int = 300,
     ):
         self.tok = tokenizer
         self.vocab_size = tokenizer.vocab_size

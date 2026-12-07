@@ -63,7 +63,7 @@ impl AgentFSM {
             max_tool_calls,
             max_think_tokens: 24,
             max_call_tokens: 128,
-            max_ans_tokens: 240,
+            max_ans_tokens: 300,
             special_count: tok.byte_offset,
             eos_id: tok.token_id("<|eos|>"),
             think_id: tok.token_id("<|think|>"),

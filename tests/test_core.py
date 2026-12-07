@@ -53,6 +53,29 @@ class TestTokenizer(unittest.TestCase):
             self.assertEqual(tok2.encode(sample), ids)
             self.assertEqual(tok2.vocab_size, tok.vocab_size)
 
+    def test_ascii_only_english_tokenizer(self):
+        corpus = [
+            "fn binary_search(arr: &[i32], target: i32) -> Option<usize> { None }\n" * 40,
+            "Use parameterized queries and Argon2id for passwords.\n" * 40,
+        ]
+        tok = ByteBPETokenizer(ascii_only=True)
+        tok.train(corpus, vocab_size=150, verbose=False)
+        self.assertTrue(tok.ascii_only)
+        self.assertEqual(tok.base_vocab_size, 97)
+        self.assertEqual(tok.vocab_size, 150)
+        # Single-digit invariant preserved
+        self.assertEqual(len(tok.encode("2026", allow_special=False)), 4)
+        # Non-English chars stripped cleanly, smart quotes normalized
+        dirty = "It\u2019s Rust \u2014 safe! \u4e2d\u6587 \u00fc"
+        self.assertEqual(tok.decode(tok.encode(dirty, allow_special=False)), "It's Rust - safe!  ")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "tok_en.json")
+            tok.save(p)
+            tok2 = ByteBPETokenizer.load(p)
+            self.assertTrue(tok2.ascii_only)
+            self.assertEqual(tok2.vocab_size, 150)
+            self.assertEqual(tok2.encode(dirty, allow_special=False), tok.encode(dirty, allow_special=False))
+
 
 class TestModelAndKVCache(unittest.TestCase):
     def test_param_count_and_recurrent_depth_kv_parity(self):

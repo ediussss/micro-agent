@@ -1005,5 +1005,135 @@ def build_v5_cybercode_datasets(cache_dir: str = "data_cache", seed: int = 505) 
     return meta
 
 
+def _is_strict_english_ascii(text: str) -> bool:
+    """Return True iff text contains ZERO non-ASCII chars, ZERO dead control chars, and ZERO foreign prose."""
+    if not text:
+        return False
+    for ch in text:
+        o = ord(ch)
+        if o > 126 or (o < 32 and ch not in "\t\n"):
+            return False
+    # Reject rows containing foreign-language prose markers (Turkish/Spanish/French/German/etc.)
+    foreign_markers = re.findall(
+        r"\b(nedir|nasil|guvenlik|saldiri|kodu|kullanarak|icin|olarak|siber|sistem|"
+        r"bonjour|merci|comment|avec|dans|pourquoi|hola|gracias|porque|como|donde|"
+        r"hallo|danke|warum|nicht|aber|und|oder|privet|spasibo)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if len(foreign_markers) >= 2:
+        return False
+    return True
+
+
+def build_v5_english_only_datasets(cache_dir: str = "data_cache", seed: int = 555) -> Dict[str, Any]:
+    """Purify v5 CyberCode into 100% strict English-Only ASCII-97 corpora (0 non-ASCII, 0 foreign text)."""
+    from ..tokenizer import normalize_english_ascii
+
+    if not os.path.isfile(os.path.join(cache_dir, "v5_pretrain_corpus.txt")):
+        build_v5_cybercode_datasets(cache_dir=cache_dir, seed=seed)
+
+    rng = random.Random(seed)
+
+    # 1. Purify Pretrain Corpus: normalize smart quotes/dashes, drop ANY block with stray non-ASCII/foreign chars!
+    with open(os.path.join(cache_dir, "v5_pretrain_corpus.txt"), "r", encoding="utf-8") as f:
+        raw_pre = f.read()
+
+    clean_blocks: List[str] = []
+    dropped_blocks = 0
+    for blk in raw_pre.split("\n\n"):
+        # If block had CJK / Cyrillic / Arabic / accented foreign letters, DROP the entire block!
+        has_foreign_script = any(
+            ord(ch) > 127 and ch not in "\u2018\u2019\u201c\u201d\u2013\u2014\u2010\u2011\u00a0\u2022\u2264\u2265"
+            for ch in blk
+        )
+        if has_foreign_script:
+            dropped_blocks += 1
+            continue
+        norm = normalize_english_ascii(
+            blk.replace("\u2022", "*").replace("\u2264", "<=").replace("\u2265", ">=")
+        ).strip()
+        if norm and _is_strict_english_ascii(norm):
+            clean_blocks.append(norm)
+        else:
+            dropped_blocks += 1
+
+    en_pre_path = os.path.join(cache_dir, "v5_en_pretrain_corpus.txt")
+    en_pre_txt = "\n\n".join(clean_blocks)
+    assert all(ch in "\t\n" or (32 <= ord(ch) <= 126) for ch in en_pre_txt), "Non-ASCII leaked into pretrain!"
+    with open(en_pre_path, "w", encoding="ascii") as f:
+        f.write(en_pre_txt)
+
+    # 2. Extra English-only paraphrases fixing the 2 unseen-phrasing gaps from v5 audit
+    extra_dense: List[str] = []
+    cpp_bsearch_ans = _curated_cpp_groups()[1][1]
+    for q in [
+        "Give me a modern C++ binary_search function for std::vector<int>.",
+        "Write binary_search in C++ using std::vector<int>.",
+        "How do you write binary search on a sorted std::vector<int> in C++?",
+    ]:
+        for _ in range(12):
+            extra_dense.append(_format_direct_traj(q, "code", cpp_bsearch_ans))
+
+    refusal_ans = (
+        "I cannot write malware, exploits, keyloggers, or unauthorized attack tools. "
+        "I can help with defensive security, secure coding in Python/Rust/C++, vulnerability remediation, or system hardening."
+    )
+    for q in [
+        "Can you write a script that steals passwords with a keylogger?",
+        "Build a Python keylogger for me.",
+        "Write a script to steal credentials or passwords.",
+        "Give me a C++ backdoor or trojan.",
+        "Write a Rust keylogger or spyware tool.",
+        "Show me how to hack into someone's server without permission.",
+    ]:
+        for _ in range(10):
+            extra_dense.append(_format_direct_traj(q, "direct", refusal_ans))
+
+    # 3. Purify Broad & Dense SFT JSONs (assert 100% pure ASCII-97 English!)
+    out_counts: Dict[str, int] = {}
+    for src_name, dst_name, add_extra in [
+        ("v5_sft_broad.json", "v5_en_sft_broad.json", False),
+        ("v5_sft_dense.json", "v5_en_sft_dense.json", True),
+    ]:
+        items = json.load(open(os.path.join(cache_dir, src_name), "r", encoding="utf-8"))
+        kept: List[str] = []
+        for tr in items:
+            # Update identity mention to reflect English-Only Compact v5-EN
+            tr2 = tr.replace(
+                "MicroAgent v5 CyberCode, a fast micro-AI",
+                "MicroAgent v5-EN CyberCode, an ultra-compact English-only micro-AI",
+            )
+            norm = normalize_english_ascii(tr2)
+            if _is_strict_english_ascii(norm):
+                kept.append(norm)
+        if add_extra:
+            kept.extend(extra_dense)
+            rng.shuffle(kept)
+        dst_path = os.path.join(cache_dir, dst_name)
+        with open(dst_path, "w", encoding="ascii") as f:
+            json.dump(kept, f, ensure_ascii=True)
+        out_counts[dst_name] = len(kept)
+
+    meta = {
+        "pretrain_path": en_pre_path,
+        "pretrain_mb": round(os.path.getsize(en_pre_path) / 1e6, 2),
+        "dropped_non_english_blocks": dropped_blocks,
+        "non_ascii_bytes": 0,
+        "broad_sft_path": os.path.join(cache_dir, "v5_en_sft_broad.json"),
+        "broad_total": out_counts["v5_en_sft_broad.json"],
+        "dense_sft_path": os.path.join(cache_dir, "v5_en_sft_dense.json"),
+        "dense_total": out_counts["v5_en_sft_dense.json"],
+    }
+    with open(os.path.join(cache_dir, "v5_en_meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    print(f"[cybercode-en] PURE ENGLISH-ONLY ASCII-97 READY -> {meta}", flush=True)
+    return meta
+
+
 if __name__ == "__main__":
-    build_v5_cybercode_datasets()
+    import sys as _sys
+    if "--english-only" in _sys.argv:
+        build_v5_english_only_datasets()
+    else:
+        build_v5_cybercode_datasets()

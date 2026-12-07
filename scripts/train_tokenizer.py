@@ -16,12 +16,13 @@ from microagent.tokenizer import ByteBPETokenizer
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train custom Byte-Level BPE tokenizer")
-    parser.add_argument("--preset", type=str, default="cpu-micro", choices=["cpu-micro", "cpu-micro-v3", "cpu-micro-v4", "gpu-small", "gpu-medium"])
+    parser.add_argument("--preset", type=str, default="cpu-micro", choices=["cpu-micro", "cpu-micro-v3", "cpu-micro-v4", "cpu-micro-v5-en", "gpu-small", "gpu-medium"])
     parser.add_argument("--out", type=str, default="checkpoints/tokenizer.json")
     parser.add_argument("--cache-dir", type=str, default="data_cache")
     parser.add_argument("--corpus", type=str, default="", help="Optional custom pretrain text corpus file")
     parser.add_argument("--sft-json", type=str, default="", help="Optional custom SFT JSON to include in tokenizer training")
     parser.add_argument("--vocab-size", type=int, default=0, help="Optional vocab size override")
+    parser.add_argument("--ascii-only", action="store_true", help="Strip all 159 non-English/control bytes (English-only ASCII-97 BPE)")
     args = parser.parse_args()
 
     cfg = get_model_preset(args.preset)
@@ -54,7 +55,7 @@ def main() -> None:
         agent_txt = "\n".join(t.gold_trajectory for t in agent_tasks if t.gold_trajectory)
         chunks.extend([agent_txt, agent_txt, agent_txt])
 
-    tok = ByteBPETokenizer()
+    tok = ByteBPETokenizer(ascii_only=args.ascii_only)
     tok.train(chunks, vocab_size=vocab_size, verbose=True)
     tok.save(args.out)
 

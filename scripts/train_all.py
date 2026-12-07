@@ -234,7 +234,7 @@ def main() -> None:
         "--preset",
         type=str,
         default="cpu-micro-v3",
-        choices=["cpu-micro", "cpu-micro-v3", "cpu-micro-v4", "gpu-small", "gpu-medium"],
+        choices=["cpu-micro", "cpu-micro-v3", "cpu-micro-v4", "cpu-micro-v5-en", "gpu-small", "gpu-medium"],
     )
     parser.add_argument(
         "--stage",

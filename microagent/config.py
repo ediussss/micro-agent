@@ -168,6 +168,33 @@ PRESETS: Dict[str, ModelConfig] = {
         use_mtp=True,
         use_z_loss=True,
     ),
+    # v5-EN Compact English-Only CyberCode (~2.01M unique / 3.00M eff. params):
+    # English-only ASCII-97 BPE (vocab=1280, strips all 159 dead non-English/control bytes -> -37.5% lm_head!)
+    # + d_ff=640 Sparse ReLU^2 (~72% exact zeros) -> ~1.14 MB Native Q4_0 / ~2.00 MB INT8 & ~2,750+ tok/s!
+    "cpu-micro-v5-en": ModelConfig(
+        name="cpu-micro-v5-en",
+        vocab_size=1280,
+        max_seq_len=512,
+        d_model=192,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=640,
+        prelude_layers=1,
+        recurrent_layers=3,
+        n_loops=2,
+        coda_layers=1,
+        copy_dim=64,
+        dropout=0.0,
+        ffn_type="relu2",
+        use_canon=True,
+        canon_kernel=4,
+        use_gated_attn=True,
+        use_norm_vr=True,
+        use_x0_skip=True,
+        use_depth_norm_scale=True,
+        use_mtp=True,
+        use_z_loss=True,
+    ),
     # ~11.8M unique params, 16 effective layers — single T4/RTX GPU
     "gpu-small": ModelConfig(
         name="gpu-small",

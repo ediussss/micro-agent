@@ -2,10 +2,51 @@
 
 use std::collections::HashMap;
 
+pub const ASCII_BASE_LEN: usize = 97;
+
+fn ascii_base_bytes() -> Vec<u8> {
+    let mut v = Vec::with_capacity(ASCII_BASE_LEN);
+    v.push(9u8);  // '\t'
+    v.push(10u8); // '\n'
+    for b in 32u8..=126u8 {
+        v.push(b);
+    }
+    v
+}
+
+/// Exact match of Python's `normalize_english_ascii`: normalizes typographic punctuation
+/// and strips all non-English / non-ASCII characters and control codes.
+pub fn normalize_english_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let mapped = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            }
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201c}' | '\u{201d}' => '"',
+            '\u{2013}' | '\u{2014}' | '\u{2010}' | '\u{2011}' => '-',
+            '\u{00a0}' => ' ',
+            other => other,
+        };
+        let code = mapped as u32;
+        if mapped == '\t' || mapped == '\n' || (32..=126).contains(&code) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
 pub struct ByteBPETokenizer {
     pub special_tokens: Vec<String>,
     pub special_to_id: HashMap<String, usize>,
     pub byte_offset: usize,
+    pub ascii_only: bool,
+    pub byte_to_tid: [Option<usize>; 256],
     pub merge_map: HashMap<(usize, usize), usize>,
     pub merge_rank: HashMap<(usize, usize), usize>,
     pub vocab_bytes: Vec<Vec<u8>>,
@@ -13,22 +54,31 @@ pub struct ByteBPETokenizer {
 }
 
 impl ByteBPETokenizer {
-    pub fn new(special_tokens: Vec<String>, merges: Vec<(usize, usize)>) -> Self {
+    pub fn new(special_tokens: Vec<String>, merges: Vec<(usize, usize)>, ascii_only: bool) -> Self {
         let mut special_to_id = HashMap::new();
         for (i, s) in special_tokens.iter().enumerate() {
             special_to_id.insert(s.clone(), i);
         }
         let byte_offset = special_tokens.len();
-        let vocab_size = byte_offset + 256 + merges.len();
+        let base_bytes: Vec<u8> = if ascii_only {
+            ascii_base_bytes()
+        } else {
+            (0u8..=255u8).collect()
+        };
+        let base_vocab = base_bytes.len();
+        let vocab_size = byte_offset + base_vocab + merges.len();
 
+        let mut byte_to_tid = [None; 256];
         let mut vocab_bytes: Vec<Vec<u8>> = vec![Vec::new(); vocab_size];
-        for b in 0..256 {
-            vocab_bytes[byte_offset + b] = vec![b as u8];
+        for (idx, &b) in base_bytes.iter().enumerate() {
+            let tid = byte_offset + idx;
+            byte_to_tid[b as usize] = Some(tid);
+            vocab_bytes[tid] = vec![b];
         }
 
         let mut merge_map = HashMap::with_capacity(merges.len());
         let mut merge_rank = HashMap::with_capacity(merges.len());
-        let mut next_id = byte_offset + 256;
+        let mut next_id = byte_offset + base_vocab;
         for (rank, (a, b)) in merges.into_iter().enumerate() {
             merge_map.insert((a, b), next_id);
             merge_rank.insert((a, b), rank);
@@ -42,6 +92,8 @@ impl ByteBPETokenizer {
             special_tokens,
             special_to_id,
             byte_offset,
+            ascii_only,
+            byte_to_tid,
             merge_map,
             merge_rank,
             vocab_bytes,
@@ -66,10 +118,15 @@ impl ByteBPETokenizer {
 
     fn encode_chunk(&self, raw: &[u8], out: &mut Vec<usize>) {
         if raw.len() == 1 {
-            out.push(self.byte_offset + raw[0] as usize);
+            if let Some(tid) = self.byte_to_tid[raw[0] as usize] {
+                out.push(tid);
+            }
             return;
         }
-        let mut ids: Vec<usize> = raw.iter().map(|&b| self.byte_offset + b as usize).collect();
+        let mut ids: Vec<usize> = raw
+            .iter()
+            .filter_map(|&b| self.byte_to_tid[b as usize])
+            .collect();
         while ids.len() >= 2 {
             let mut best_rank = usize::MAX;
             let mut best_pair = None;
@@ -102,6 +159,13 @@ impl ByteBPETokenizer {
 
     /// Exact match of Python regex: `[0-9]|[A-Za-z_]+|[^\sA-Za-z0-9_]+|\s+`
     fn pretokenize_and_encode(&self, s: &str, out: &mut Vec<usize>) {
+        let owned;
+        let s: &str = if self.ascii_only {
+            owned = normalize_english_ascii(s);
+            &owned
+        } else {
+            s
+        };
         let mut chars = s.char_indices().peekable();
         while let Some(&(start, ch)) = chars.peek() {
             if ch.is_ascii_digit() {
@@ -208,5 +272,24 @@ impl ByteBPETokenizer {
             out.push_str(&String::from_utf8_lossy(&buf));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ascii_only_tokenizer_roundtrip_and_non_english_strip() {
+        let specials = vec!["<|pad|>".to_string(), "<|bos|>".to_string(), "<|eos|>".to_string()];
+        let tok = ByteBPETokenizer::new(specials, vec![], true);
+        assert_eq!(tok.vocab_size, 3 + ASCII_BASE_LEN);
+        let sample = "<|bos|>fn main() { let x = 42; }\n<|eos|>";
+        let ids = tok.encode(sample, true);
+        assert_eq!(tok.decode(&ids, false), sample);
+        // Smart quotes normalize to ASCII; non-English chars strip cleanly without panic
+        let dirty = "It\u{2019}s Rust \u{2014} safe! \u{4e2d}\u{6587} \u{00fc}";
+        let clean_ids = tok.encode(dirty, false);
+        assert_eq!(tok.decode(&clean_ids, false), "It's Rust - safe!  ");
     }
 }
