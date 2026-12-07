@@ -248,6 +248,7 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=str, default="data_cache")
     parser.add_argument("--pretrain-corpus", type=str, default="", help="Optional custom pretrain text file (e.g. data_cache/v4_pretrain_corpus.txt)")
     parser.add_argument("--sft-json", type=str, default="", help="Optional custom SFT JSON file (e.g. data_cache/v4_sft_omni.json)")
+    parser.add_argument("--init-ckpt", type=str, default="", help="Optional explicit checkpoint to initialize stage weights from")
     parser.add_argument("--three-phase-sft", action="store_true", help="Make stage 2b a middle stable continuation before stage 2c decay+EMA")
     parser.add_argument("--pretrain-steps", type=int, default=550)
     parser.add_argument("--sft-steps", type=int, default=550)
@@ -416,7 +417,11 @@ def main() -> None:
     # STAGE 2 / 2a / 2b / 2c: OMNI AGENT SFT (WSD + Tail EMA)
     # =========================================================================
     if args.stage in ("all", "2", "2a", "2b", "2c"):
-        if args.stage in ("2", "2a"):
+        if args.init_ckpt:
+            ckpt_init = torch.load(args.init_ckpt, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt_init["state_dict"])
+            print(f"[stage{args.stage}] Loaded explicit init checkpoint from {args.init_ckpt}", flush=True)
+        elif args.stage in ("2", "2a"):
             ckpt1 = torch.load(stage1_path, map_location=device, weights_only=False)
             model.load_state_dict(ckpt1["state_dict"])
             print(f"[stage{args.stage}] Loaded Stage-1 checkpoint from {stage1_path}", flush=True)
