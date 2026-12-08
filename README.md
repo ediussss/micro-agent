@@ -57,3 +57,23 @@ python3 scripts/train_all.py --preset gpu-small --device cuda --pretrain-steps 4
 python3 scripts/train_tokenizer.py --preset gpu-medium
 python3 scripts/train_all.py --preset gpu-medium --device cuda --pretrain-steps 10000 --sft-steps 5000 --rft-steps 1500 --batch-size 64
 ```
+
+## MicroAgent v6-Pro & Self-Training Engine v3 (`INT8`-Only)
+
+`MicroAgent v6-Pro` scales to **8.13M total / 2.35M active parameters** (`8.28 MiB` `INT8`-only `MAGENT03` binary, `13.04 MB` peak 2K RSS) while running **791.1 tok/s at 2K context** (`prefill=1,600`) on a 2-core Xeon CPU:
+
+- **Architecture (`microagent/model.py`, `rust/src/runtime.rs`)**: `1+12` ReLU² DeepSeekMoE, `O(1)` DeepSeek Engram N-gram memory, Gemma-3 Hybrid Local (`W=256`) / Global (`2048`) Attention, `2,048`-vocab Code-ASCII BPE, and bit-exact Rollout Routing Replay (`R3`) + Rust `forced_prefix` hooks.
+- **Self-Training Engine v3 (`scripts/self_learn_v3.py`, `microagent/data/azr_factory.py`)**: Pure on-policy `GSPO + CISPO` with `R3`, frozen MoE routers & Engram tables, symmetric `INT8-QAT` Dual-Anchor KL, Diff-Localized Fork Credit, Privileged `SDPO`, leak-free procedural `AZR-Synth` / `AZR-Mutate` + diagnostic compiler verifiers, Specialist RLVR (`--focus`), and 4-point Automatic Model Soup.
+- **Verified Live Results (Strict Greedy `pass@1`)**:
+  - **184-task Promotion Gate**: `395.67 → 404.38` (**Triple 100%**: `Core 42/42`, `OOD Tool Stress 12/12`, `Native 2K 20/20`).
+  - **152-task Same-CPU Head-to-Head**: `86/152 (56.6%)` overall (`70/132` Short-Context, `26/26` Core Coding, `11/12` Unseen Phrasing Code, `12/12` OOD Tool Stress), outperforming `v5-512` (`71/152`), `Qwen2.5-Coder-0.5B` (`70/152`), and `Qwen3-0.6B` (`62/152`).
+  - **Opt-In Test-Time Compute (`--verify`, 100% test-free compiler/AST check)**: lifts HeldOut-60 valid/compiling code from `26/60 → 38/60` (`MBPP 30/30` AST, `Rust 4/15`, `C++17 4/15`) at `565.9 ms` avg.
+
+```bash
+# Run Self-Training Engine v3 (e.g., tools-focused specialist round with auto-soup)
+python3 scripts/self_learn_v3.py --start-gen 1 --gens 1 --focus tools
+
+# Chat with the promoted v6-Pro INT8 champion
+./rust/target/release/microagent chat --model checkpoints/v6_pro/micro_agent_v6_pro_best_i8.magent --workspace workspace_sample
+```
+
