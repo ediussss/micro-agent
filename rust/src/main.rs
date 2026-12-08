@@ -305,17 +305,26 @@ fn cmd_sample_worker(args: &[String]) {
             continue;
         }
         // Backward-compatible protocols:
-        //   6-field: workspace \t init_mem \t temp \t top_k \t seed \t prompt
-        //   9-field: workspace \t init_mem \t temp \t top_k \t min_p \t rep_pen \t seed \t keep_hist \t prompt
-        let raw_parts: Vec<&str> = line.splitn(9, '\t').collect();
-        let (ws, mem_field, temp, top_k, min_p, rep_pen, seed, keep_hist, prompt_raw) = if raw_parts.len() == 9 {
+        //   6-field:  workspace \t init_mem \t temp \t top_k \t seed \t prompt
+        //   9-field:  workspace \t init_mem \t temp \t top_k \t min_p \t rep_pen \t seed \t keep_hist \t prompt
+        //   10-field: workspace \t init_mem \t temp \t top_k \t min_p \t rep_pen \t seed \t keep_hist \t prompt \t forced_prefix
+        let raw_parts: Vec<&str> = line.splitn(10, '\t').collect();
+        let (ws, mem_field, temp, top_k, min_p, rep_pen, seed, keep_hist, prompt_raw, prefix_raw) = if raw_parts.len() == 10 {
             let t: f32 = raw_parts[2].parse().unwrap_or(0.0);
             let k: usize = raw_parts[3].parse().unwrap_or(24);
             let mp: f32 = raw_parts[4].parse().unwrap_or(if t > 1e-6 { 0.08 } else { 0.0 });
             let rp: f32 = raw_parts[5].parse().unwrap_or(1.0);
             let sd: u64 = raw_parts[6].parse().unwrap_or(0);
             let kh: bool = raw_parts[7].trim() == "1";
-            (raw_parts[0], raw_parts[1], t, k, mp, rp, sd, kh, raw_parts[8])
+            (raw_parts[0], raw_parts[1], t, k, mp, rp, sd, kh, raw_parts[8], raw_parts[9])
+        } else if raw_parts.len() == 9 {
+            let t: f32 = raw_parts[2].parse().unwrap_or(0.0);
+            let k: usize = raw_parts[3].parse().unwrap_or(24);
+            let mp: f32 = raw_parts[4].parse().unwrap_or(if t > 1e-6 { 0.08 } else { 0.0 });
+            let rp: f32 = raw_parts[5].parse().unwrap_or(1.0);
+            let sd: u64 = raw_parts[6].parse().unwrap_or(0);
+            let kh: bool = raw_parts[7].trim() == "1";
+            (raw_parts[0], raw_parts[1], t, k, mp, rp, sd, kh, raw_parts[8], "")
         } else {
             let parts: Vec<&str> = line.splitn(6, '\t').collect();
             if parts.len() < 6 { continue; }
@@ -323,7 +332,7 @@ fn cmd_sample_worker(args: &[String]) {
             let k: usize = parts[3].parse().unwrap_or(24);
             let sd: u64 = parts[4].parse().unwrap_or(0);
             let mp = if t > 1e-6 { 0.08 } else { 0.0 };
-            (parts[0], parts[1], t, k, mp, 1.0f32, sd, false, parts[5])
+            (parts[0], parts[1], t, k, mp, 1.0f32, sd, false, parts[5], "")
         };
 
         let mut init_mem = BTreeMap::new();
@@ -335,11 +344,12 @@ fn cmd_sample_worker(args: &[String]) {
             }
         }
         let prompt = prompt_raw.replace("\\n", "\n");
+        let forced_prefix = prefix_raw.replace("\\t", "\t").replace("\\n", "\n");
 
         if !keep_hist {
             tools.reset_env(ws, init_mem);
         }
-        let res = rt.run_sampled_ex(&prompt, &mut tools, temp, top_k, min_p, rep_pen, seed, keep_hist, None::<fn(&str, &str)>);
+        let res = rt.run_sampled_prefix(&prompt, &mut tools, temp, top_k, min_p, rep_pen, seed, keep_hist, &forced_prefix, None::<fn(&str, &str)>);
 
         let called: Vec<String> = res.steps.iter().filter_map(|s| s.tool_name.clone()).collect();
         let mem_str: Vec<String> = tools.memory.iter().map(|(k, v)| format!("{}={}", k, v)).collect();

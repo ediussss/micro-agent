@@ -258,6 +258,13 @@ class TestModelAndKVCache(unittest.TestCase):
             diff_chunk = (full_logits - torch.cat([l0, l1] + l2, dim=1)).abs().max().item()
             self.assertLess(diff_chunk, 1e-4, f"v6-Pro chunked clone hybrid KV mismatch: {diff_chunk}")
 
+            # Verify Rollout Routing Replay (R3) captures all 8 MoE exec steps and replays bit-exactly
+            routes = []
+            l_rec, _ = model(idx, routing_out=routes)
+            self.assertEqual(len(routes), 8)
+            l_rep, _ = model(idx, forced_routing=routes)
+            self.assertLess((l_rec - l_rep).abs().max().item(), 1e-6)
+
         # Verify INT8 STE QAT + aux-loss-free MoE bias update + Engram gradient flow
         model.train()
         set_qat_mode(model, True, bits=8)

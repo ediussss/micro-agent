@@ -106,7 +106,7 @@ impl AgentRuntime {
     where
         F: FnMut(&str, &str),
     {
-        self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, false, on_event)
+        self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, false, "", on_event)
     }
 
     /// Multi-turn interactive chat turn that preserves KV history across turns until the context window fills.
@@ -119,7 +119,7 @@ impl AgentRuntime {
     where
         F: FnMut(&str, &str),
     {
-        self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, true, on_event)
+        self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, true, "", on_event)
     }
 
     pub fn run_sampled<F>(
@@ -135,7 +135,7 @@ impl AgentRuntime {
         F: FnMut(&str, &str),
     {
         let mp = if temperature > 1e-6 { 0.08 } else { 0.0 };
-        self.run_internal(user_prompt, tools, temperature, top_k, mp, 1.0, seed, false, on_event)
+        self.run_internal(user_prompt, tools, temperature, top_k, mp, 1.0, seed, false, "", on_event)
     }
 
     /// Extended sampler supporting min-p filtering, gentle repetition penalty, and persistent multi-turn KV history.
@@ -154,7 +154,38 @@ impl AgentRuntime {
     where
         F: FnMut(&str, &str),
     {
-        self.run_internal(user_prompt, tools, temperature, top_k, min_p, rep_penalty, seed, keep_history, on_event)
+        self.run_internal(user_prompt, tools, temperature, top_k, min_p, rep_penalty, seed, keep_history, "", on_event)
+    }
+
+    /// Extended sampler with optional forced assistant prefix (for Prefix-RFT & Step-Branching in Self-Training v3).
+    pub fn run_sampled_prefix<F>(
+        &mut self,
+        user_prompt: &str,
+        tools: &mut ToolSuite,
+        temperature: f32,
+        top_k: usize,
+        min_p: f32,
+        rep_penalty: f32,
+        seed: u64,
+        keep_history: bool,
+        forced_prefix: &str,
+        on_event: Option<F>,
+    ) -> AgentResult
+    where
+        F: FnMut(&str, &str),
+    {
+        self.run_internal(
+            user_prompt,
+            tools,
+            temperature,
+            top_k,
+            min_p,
+            rep_penalty,
+            seed,
+            keep_history,
+            forced_prefix,
+            on_event,
+        )
     }
 
     /// Opt-in `--verify` mode: runs 1-shot greedy, syntax/compile-checks fenced Python/Rust/C++ output,
@@ -166,7 +197,7 @@ impl AgentRuntime {
         tools: &mut ToolSuite,
         keep_history: bool,
     ) -> (AgentResult, &'static str) {
-        let first = self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, keep_history, None::<fn(&str, &str)>);
+        let first = self.run_internal(user_prompt, tools, 0.0, 0, 0.0, 1.0, 0, keep_history, "", None::<fn(&str, &str)>);
         match verify_answer_code(&first.answer) {
             Ok(_) => (first, "ok"),
             Err((lang, diag)) => {
@@ -174,7 +205,7 @@ impl AgentRuntime {
                     "Fix this {} error:\n{}\nWrite the corrected {} code.",
                     lang, diag, lang
                 );
-                let second = self.run_internal(&fix_prompt, tools, 0.0, 0, 0.0, 1.0, 0, true, None::<fn(&str, &str)>);
+                let second = self.run_internal(&fix_prompt, tools, 0.0, 0, 0.0, 1.0, 0, true, "", None::<fn(&str, &str)>);
                 if verify_answer_code(&second.answer).is_ok() {
                     (second, "repaired")
                 } else {
@@ -194,6 +225,7 @@ impl AgentRuntime {
         rep_penalty: f32,
         seed: u64,
         keep_history: bool,
+        forced_prefix: &str,
         mut on_event: Option<F>,
     ) -> AgentResult
     where
@@ -232,12 +264,59 @@ impl AgentRuntime {
         let mut valid_syntax = true;
         let mut final_answer = String::new();
         let mut tool_calls_made = 0usize;
+        let mut init_seg_ids: Vec<usize> = Vec::new();
+
+        // Optional forced assistant prefix (for Prefix-RFT code completion & Step-Branching after <|obs|>!)
+        if !forced_prefix.is_empty() {
+            let pref_ids = self.tok.encode(forced_prefix, true);
+            if !pref_ids.is_empty() && self.work_cache.seq_len + pref_ids.len() + 8 < max_len {
+                let t_p = Instant::now();
+                self.prefill(&pref_ids);
+                model_ns += t_p.elapsed().as_nanos();
+                turn_ids.extend_from_slice(&pref_ids);
+                forced_tokens += pref_ids.len();
+                let mut in_obs = false;
+                for &pid in &pref_ids {
+                    if pid == obs_id {
+                        let (th, call_opt, _, _) = self.parse_segment(
+                            &init_seg_ids, think_id, call_id, end_call_id, ans_id, eos_id,
+                        );
+                        if let Some(call_s) = call_opt {
+                            let t_name = call_s.split(':').next().unwrap_or("").trim().to_string();
+                            let t_arg = call_s.split_once(':').map(|x| x.1.trim().to_string()).unwrap_or_default();
+                            tool_calls_made += 1;
+                            steps.push(AgentStep {
+                                thought: th,
+                                tool_name: if t_name.is_empty() { None } else { Some(t_name) },
+                                tool_arg: Some(t_arg),
+                                observation: None,
+                                tool_ok: Some(true),
+                            });
+                        }
+                        init_seg_ids.clear();
+                        fsm.on_observation_injected();
+                        in_obs = true;
+                    } else if in_obs && (pid == think_id || pid == call_id || pid == ans_id) {
+                        in_obs = false;
+                        init_seg_ids.push(pid);
+                        if self.constrained {
+                            fsm.advance(pid);
+                        }
+                    } else if !in_obs {
+                        init_seg_ids.push(pid);
+                        if self.constrained {
+                            fsm.advance(pid);
+                        }
+                    }
+                }
+            }
+        }
 
         let max_seg_cap = if max_len >= 1024 { 512usize } else { 320usize };
         let max_ans_cap = if max_len >= 1024 { 480usize } else { 300usize };
 
-        for _ in 0..(self.max_tool_calls + 2) {
-            let mut seg_ids: Vec<usize> = Vec::new();
+        for seg_iter in 0..(self.max_tool_calls + 2) {
+            let mut seg_ids: Vec<usize> = if seg_iter == 0 { std::mem::take(&mut init_seg_ids) } else { Vec::new() };
             let step_budget = max_seg_cap.min(max_len.saturating_sub(self.work_cache.seq_len + 4)).max(16);
             fsm.max_ans_tokens = max_ans_cap.min(step_budget.saturating_sub(36).max(8));
             let mut stopped_on: Option<usize> = None;

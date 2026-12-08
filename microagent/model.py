@@ -478,7 +478,12 @@ class DeepSeekMoEFFN(nn.Module):
         self._accum_counts = torch.zeros(cfg.n_routed_experts, dtype=torch.float64)
         self._accum_tokens: int = 0
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        forced_top_idx: Optional[torch.Tensor] = None,
+        routing_out: Optional[List[torch.Tensor]] = None,
+    ) -> torch.Tensor:
         B, T, D = x.shape
         out = self.shared_down(F.relu(self.shared_up(x)).square())
 
@@ -486,12 +491,17 @@ class DeepSeekMoEFFN(nn.Module):
         N = flat_x.size(0)
         raw_logits = self.w_router(flat_x).float()
         raw_scores = torch.sigmoid(raw_logits)
-        sel_scores = raw_scores + self.expert_bias.unsqueeze(0)
-        _, top_idx = torch.topk(sel_scores, k=self.top_k, dim=-1)  # (N, K)
+        if forced_top_idx is not None:
+            top_idx = forced_top_idx
+        else:
+            sel_scores = raw_scores + self.expert_bias.unsqueeze(0)
+            _, top_idx = torch.topk(sel_scores, k=self.top_k, dim=-1)  # (N, K)
+        if routing_out is not None:
+            routing_out.append(top_idx.detach())
         top_w = raw_scores.gather(1, top_idx)
         top_w = (top_w / (top_w.sum(dim=-1, keepdim=True) + 1e-8)).to(x.dtype)
 
-        if self.training:
+        if self.training and forced_top_idx is None:
             with torch.no_grad():
                 bc = torch.bincount(top_idx.reshape(-1).detach().cpu(), minlength=self.n_experts).double()
                 self._accum_counts += bc
@@ -667,6 +677,8 @@ class TransformerBlock(nn.Module):
         vr_params=None,
         kv_cache: Optional[KVCache] = None,
         local_window: int = 0,
+        forced_top_idx: Optional[torch.Tensor] = None,
+        routing_out: Optional[List[torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         pos_offset = kv_cache.seq_len if kv_cache is not None else 0
         h1 = self.norm1(x)
@@ -694,7 +706,10 @@ class TransformerBlock(nn.Module):
         if self.canon_c is not None:
             cc_buf = kv_cache.canon_c_cache[exec_step] if (kv_cache is not None and kv_cache.canon_c_cache is not None) else None
             h2 = self.canon_c(h2, hist_cache=cc_buf, pos_offset=pos_offset)
-        x = x + self.ffn(h2)
+        if isinstance(self.ffn, DeepSeekMoEFFN):
+            x = x + self.ffn(h2, forced_top_idx=forced_top_idx, routing_out=routing_out)
+        else:
+            x = x + self.ffn(h2)
         return x, raw_v
 
 
@@ -892,6 +907,8 @@ class MicroAgentLM(nn.Module):
         idx: torch.Tensor,
         targets: Optional[torch.Tensor] = None,
         kv_cache: Optional[KVCache] = None,
+        forced_routing: Optional[List[torch.Tensor]] = None,
+        routing_out: Optional[List[torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         B, T = idx.shape
         pos_offset = kv_cache.seq_len if kv_cache is not None else 0
@@ -942,6 +959,7 @@ class MicroAgentLM(nn.Module):
                 elif self.val_lambdas is not None:
                     vr_params = torch.sigmoid(self.val_lambdas[exec_step])
             is_glob = self.config.is_global_step(exec_step)
+            step_forced = forced_routing[exec_step] if (forced_routing is not None and exec_step < len(forced_routing)) else None
             out_x, raw_v = block(
                 cur_x,
                 cos_g if is_glob else cos_l,
@@ -951,6 +969,8 @@ class MicroAgentLM(nn.Module):
                 vr_params=vr_params,
                 kv_cache=kv_cache,
                 local_window=0 if is_glob else self.config.local_window,
+                forced_top_idx=step_forced,
+                routing_out=routing_out,
             )
             if exec_step == 0:
                 v0 = raw_v
