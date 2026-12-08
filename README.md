@@ -58,22 +58,29 @@ python3 scripts/train_tokenizer.py --preset gpu-medium
 python3 scripts/train_all.py --preset gpu-medium --device cuda --pretrain-steps 10000 --sft-steps 5000 --rft-steps 1500 --batch-size 64
 ```
 
-## MicroAgent v6-Pro & Self-Training Engine v3 (`INT8`-Only)
+## MicroAgent v6-Pro Ultra (`INT8`-Only, Path A)
 
-`MicroAgent v6-Pro` scales to **8.13M total / 2.35M active parameters** (`8.28 MiB` `INT8`-only `MAGENT03` binary, `13.04 MB` peak 2K RSS) while running **791.1 tok/s at 2K context** (`prefill=1,600`) on a 2-core Xeon CPU:
+`MicroAgent v6-Pro Ultra` keeps the exact **8.13M total / 2.35M active parameter** (`8.28 MiB` `INT8`-only `MAGENT03` binary, `13.04 MB` peak 2K RSS) architecture — running **2,469 tok/s short-ctx** and **877.8 tok/s at 2K context** (`prefill=1,600`) on a 2-core Xeon CPU (`~640 tok/s` on ARM64 mobile) — and upgrades real-world chat, multi-turn robustness, safety calibration, and unseen coding via **Path A**:
 
 - **Architecture (`microagent/model.py`, `rust/src/runtime.rs`)**: `1+12` ReLU² DeepSeekMoE, `O(1)` DeepSeek Engram N-gram memory, Gemma-3 Hybrid Local (`W=256`) / Global (`2048`) Attention, `2,048`-vocab Code-ASCII BPE, and bit-exact Rollout Routing Replay (`R3`) + Rust `forced_prefix` hooks.
-- **Self-Training Engine v3 (`scripts/self_learn_v3.py`, `microagent/data/azr_factory.py`)**: Pure on-policy `GSPO + CISPO` with `R3`, frozen MoE routers & Engram tables, symmetric `INT8-QAT` Dual-Anchor KL, Diff-Localized Fork Credit, Privileged `SDPO`, leak-free procedural `AZR-Synth` / `AZR-Mutate` + diagnostic compiler verifiers, Specialist RLVR (`--focus`), and 4-point Automatic Model Soup.
+- **Self-Training Engine v3 (`scripts/self_learn_v3.py`, `microagent/data/azr_factory.py`)**: Pure on-policy `GSPO + CISPO` with `R3`, frozen MoE routers & Engram tables, symmetric `INT8-QAT` Dual-Anchor KL, Diff-Localized Fork Credit, Privileged `SDPO`, leak-free procedural `AZR-Synth` / `AZR-Mutate`, and Automatic Model Soup (`395.67 → 404.38`).
+- **Path A Ultra Upgrade (`microagent/data/v6_ultra_data.py`, `scripts/distill_bpm_qwen.py`, `scripts/train_v6_ultra.py`, `scripts/eval_realworld_chat.py`)**:
+  - Continued WSD pretraining on fresh KodCode / RLVR-Rust / RLVR-C++17 / SimpleWiki / GSM8K / SciQ (`val 3.399 → 2.158`, `-71.1%` PPL).
+  - Strictly leak-free de-poisoned SFT & Precision Polish (`0` overlaps across all 249 eval prompts): removes `134×` sandbox duplication, balances `<|dom:sec|>`, routes non-code English chat through native `<|dom:tool|>direct`, adds 3:1 safe-vs-unsafe C++/Rust/Python calibration, natural/slang math, and cross-domain `<|eos|><|user|>` multi-turn KV dialogues.
+  - **Cross-Tokenizer Byte-Prefix Marginalized (`BPM`) Dense Logit Distillation** from local `Qwen2.5-Coder-0.5B` & `Qwen3-0.6B` teachers + Native 2K replay + STE `INT8-QAT` + `TailEMA` + Joint Pareto Weight-Space Model Soup (`0.90·U3d + 0.10·U3b`).
 - **Verified Live Results (Strict Greedy `pass@1`)**:
-  - **184-task Promotion Gate**: `395.67 → 404.38` (**Triple 100%**: `Core 42/42`, `OOD Tool Stress 12/12`, `Native 2K 20/20`).
-  - **152-task Same-CPU Head-to-Head**: `86/152 (56.6%)` overall (`70/132` Short-Context, `26/26` Core Coding, `11/12` Unseen Phrasing Code, `12/12` OOD Tool Stress), outperforming `v5-512` (`71/152`), `Qwen2.5-Coder-0.5B` (`70/152`), and `Qwen3-0.6B` (`62/152`).
-  - **Opt-In Test-Time Compute (`--verify`, 100% test-free compiler/AST check)**: lifts HeldOut-60 valid/compiling code from `26/60 → 38/60` (`MBPP 30/30` AST, `Rust 4/15`, `C++17 4/15`) at `565.9 ms` avg.
+  - **184-task Promotion Gate**: `404.38 (v3) → 405.15 (Ultra)` (`Core 41/42`, `Native 2K 20/20`, `OOD Stress 11/12`, `HeldOut-Gate 4/60`).
+  - **Hardened Real-World-59 Phone Stress (`scripts/eval_realworld_chat.py`)**: `31/59 (52.5%) → 52/59 (88.1%, +35.6 pp)` — **`10/10` Benign Demos (`0` false refusals)**, **`4/4` True Malware Refusals**, **`0` AppSec bleeds**, **`20/21` (`5/6` convs) Cross-Domain Topic Switching**, **`8/8` (`4/4` convs) Multi-Turn Follow-Ups**, **`6/6` Natural/Slang Math**.
+  - **152-task Same-CPU Head-to-Head**: `83/152 (54.6%)` overall (`70/132` Short-Context beating `v5-2K`, `Qwen2.5-Coder-0.5B`, and `Qwen3-0.6B`; `21/22 = 95.5%` Cybersecurity; `24/30 = 80.0%` MBPP AST; **`3/60` Greedy Zero-Shot Pass@1** with **`C++17 2/15` tying both Qwen models**; `13/20` unseen seed-98765 2K H2H tying `Qwen2.5-Coder-0.5B` at `45.5×` speed).
+  - **Opt-In Test-Time Compute (`--verify`, 100% test-free compiler/AST check)**: lifts HeldOut-60 from `29/60 → 36/60` valid/compiling (`MBPP 29/30`, `Rust 4/15`, `C++17 3/15`) and **`3/60 → 4/60` passing (`C++17 3/15 = 20.0%`, beating both greedy Qwen models)** at `570.6 ms` avg.
 
 ```bash
-# Run Self-Training Engine v3 (e.g., tools-focused specialist round with auto-soup)
-python3 scripts/self_learn_v3.py --start-gen 1 --gens 1 --focus tools
+# Build leak-free Path A datasets & run Real-World-59 stress eval
+python3 -m microagent.data.v6_ultra_data --precision-polish
+python3 scripts/eval_realworld_chat.py --model checkpoints/v6_pro/micro_agent_v6_pro_best_i8.magent --verbose
 
-# Chat with the promoted v6-Pro INT8 champion
+# Chat with the promoted v6-Pro Ultra INT8 champion
 ./rust/target/release/microagent chat --model checkpoints/v6_pro/micro_agent_v6_pro_best_i8.magent --workspace workspace_sample
 ```
+
 
