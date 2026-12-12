@@ -6,3 +6,8 @@ data_cache/
 *.magent
 rust/target/
 .pytest_cache/
+android/build_direct/
+android/app/build/
+android/.gradle/
+*.apk
+*.idsig
