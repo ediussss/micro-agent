@@ -80,6 +80,8 @@ pub struct ModelConfig {
     pub local_window: usize,
     pub local_rope_theta: f32,
     pub global_exec_steps: Vec<usize>,
+    // v7-Agent (MAGENT04) LoopMoE information flow (arXiv:2611.34276)
+    pub use_loop_fusion: bool,
 }
 
 impl ModelConfig {
@@ -166,6 +168,9 @@ pub struct MicroAgentModel {
     pub pointer_copy: Option<PointerCopyWeights>,
     pub engram_canon_map: Vec<u16>,
     pub engram_layers: Vec<EngramLayerWeights>,
+    pub loop_ret_gate: Vec<f32>, // sigmoid-activated retention gate [d_model]
+    pub loop_in_gate: Vec<f32>,  // sigmoid-activated input injection gate [d_model]
+    pub pc_alpha: Vec<f32>,      // Prelude->Coda residual weight [d_model]
     pub rope_cos: Vec<f32>,
     pub rope_sin: Vec<f32>,
     pub rope_cos_local: Vec<f32>,
@@ -299,6 +304,7 @@ impl KVCache {
 pub struct Scratch {
     pub x: Vec<f32>,
     pub x0: Vec<f32>,
+    pub h_prelude: Vec<f32>,
     pub xb: Vec<f32>,
     pub xb2: Vec<f32>,
     pub q: Vec<f32>,
@@ -333,6 +339,7 @@ impl Scratch {
         Self {
             x: vec![0.0; cfg.d_model],
             x0: vec![0.0; cfg.d_model],
+            h_prelude: vec![0.0; if cfg.use_loop_fusion { cfg.d_model } else { 0 }],
             xb: vec![0.0; cfg.d_model],
             xb2: vec![0.0; cfg.d_model],
             q: vec![0.0; cfg.d_model],
@@ -444,14 +451,16 @@ impl MicroAgentModel {
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        let (is_v3, is_v6) = if &magic == b"MAGENT03" {
-            (true, true)
+        let (is_v3, is_v6, is_v7) = if &magic == b"MAGENT04" {
+            (true, true, true)
+        } else if &magic == b"MAGENT03" {
+            (true, true, false)
         } else if &magic == b"MAGENT02" {
-            (true, false)
+            (true, false, false)
         } else if &magic == b"MAGENT01" {
-            (false, false)
+            (false, false, false)
         } else {
-            panic!("Invalid .magent magic header (expected MAGENT01, MAGENT02, or MAGENT03)");
+            panic!("Invalid .magent magic header (expected MAGENT01, MAGENT02, MAGENT03, or MAGENT04)");
         };
 
         let vocab_size = read_u32(&mut r)? as usize;
@@ -569,6 +578,7 @@ impl MicroAgentModel {
             local_window,
             local_rope_theta,
             global_exec_steps,
+            use_loop_fusion: is_v7,
         };
 
         let n_special = read_u32(&mut r)? as usize;
@@ -769,6 +779,17 @@ impl MicroAgentModel {
             (Vec::new(), Vec::new())
         };
 
+        let (loop_ret_gate, loop_in_gate, pc_alpha) = if is_v7 {
+            let ret_raw = read_f32_vec(&mut r, cfg.d_model)?;
+            let in_raw = read_f32_vec(&mut r, cfg.d_model)?;
+            let pca = read_f32_vec(&mut r, cfg.d_model)?;
+            let ret_sig = ret_raw.into_iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+            let in_sig = in_raw.into_iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
+            (ret_sig, in_sig, pca)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
         let build_rope = |theta: f32| -> (Vec<f32>, Vec<f32>) {
             let half = cfg.head_dim / 2;
             let mut rc = vec![0.0f32; cfg.max_seq_len * half];
@@ -808,6 +829,9 @@ impl MicroAgentModel {
                 pointer_copy,
                 engram_canon_map,
                 engram_layers,
+                loop_ret_gate,
+                loop_in_gate,
+                pc_alpha,
                 rope_cos,
                 rope_sin,
                 rope_cos_local,
@@ -1153,7 +1177,15 @@ impl MicroAgentModel {
             self.run_block(&self.blocks[b], exec_step, pos, c0, c1, c2, cache, sc);
             exec_step += 1;
         }
+        if self.cfg.use_loop_fusion {
+            sc.h_prelude.copy_from_slice(&sc.x);
+        }
         for loop_idx in 0..self.cfg.n_loops {
+            if loop_idx > 0 && self.cfg.use_loop_fusion {
+                for i in 0..self.cfg.d_model {
+                    sc.x[i] = self.loop_ret_gate[i] * sc.x[i] + self.loop_in_gate[i] * sc.h_prelude[i];
+                }
+            }
             let emb_off = loop_idx * self.cfg.d_model;
             for i in 0..self.cfg.d_model {
                 sc.x[i] += self.loop_step_emb[emb_off + i];
@@ -1161,6 +1193,11 @@ impl MicroAgentModel {
             for b in pre_end..rec_end {
                 self.run_block(&self.blocks[b], exec_step, pos, c0, c1, c2, cache, sc);
                 exec_step += 1;
+            }
+        }
+        if self.cfg.use_loop_fusion {
+            for i in 0..self.cfg.d_model {
+                sc.x[i] += self.pc_alpha[i] * sc.h_prelude[i];
             }
         }
         for b in rec_end..self.blocks.len() {

@@ -54,6 +54,8 @@ class ModelConfig:
     local_window: int = 0               # 0 = all global; >0 = Gemma-3 Hybrid SWA local window
     local_rope_theta: float = 10000.0   # Local sliding-window RoPE base frequency
     global_exec_steps: tuple = ()       # Execution steps using full 2K global attention
+    # --- v7-Agent LoopMoE Information Flow Switches (arXiv:2611.34276, default False for v1-v6.1 compat) ---
+    use_loop_fusion: bool = False       # Gated inner-loop state fusion + Prelude->Coda cross-stage residual
 
     @property
     def head_dim(self) -> int:
@@ -334,6 +336,51 @@ PRESETS: Dict[str, ModelConfig] = {
         local_window=256,
         local_rope_theta=10000.0,
         global_exec_steps=(1, 3, 5, 7, 9),
+    ),
+    # v7-Agent-50M Core30 Frontier Edge Agent (~49.5M unique INT8 / ~10.7M active compute, strictly NO Q4_0):
+    # Optimal LoopMoE topology (arXiv:2611.34276): 2 prelude + 3x2 shared core (30%!) + 2 coda = 10 eff layers,
+    # Gated inner-loop state fusion + Prelude->Coda cross-stage residual (MAGENT04),
+    # DeepSeekMoE 1x384 shared + 16x384 Top-2 routed, Engram 2x(8x12007x48) (~23% of sparse, arXiv:2601.07372),
+    # Gemma-3 Hybrid 5-Local (W=256) / 5-Global (2K) Attn, Code-ASCII 4096 BPE (~20-30% shorter C++/Rust).
+    "v7-agent-50m": ModelConfig(
+        name="v7-agent-50m",
+        vocab_size=4096,
+        max_seq_len=2048,
+        d_model=384,
+        n_heads=6,
+        n_kv_heads=2,
+        d_ff=1024,
+        prelude_layers=2,
+        recurrent_layers=3,
+        n_loops=2,
+        coda_layers=2,
+        rope_theta=50000.0,
+        copy_dim=64,
+        special_token_cutoff=16,
+        dropout=0.05,
+        ffn_type="relu2",
+        use_canon=True,
+        canon_kernel=4,
+        use_gated_attn=True,
+        use_norm_vr=True,
+        use_x0_skip=True,
+        use_depth_norm_scale=True,
+        use_mtp=True,
+        use_z_loss=True,
+        use_moe=True,
+        n_routed_experts=16,
+        n_active_experts=2,
+        d_shared_ff=384,
+        d_expert_ff=384,
+        use_engram=True,
+        engram_exec_steps=(0, 9),
+        engram_buckets=12007,
+        engram_heads=4,
+        engram_dim=48,
+        local_window=256,
+        local_rope_theta=10000.0,
+        global_exec_steps=(1, 3, 5, 7, 9),
+        use_loop_fusion=True,
     ),
     # ~11.8M unique params, 16 effective layers — single T4/RTX GPU
     "gpu-small": ModelConfig(

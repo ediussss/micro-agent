@@ -20,6 +20,7 @@ from microagent.tokenizer import ByteBPETokenizer
 MAGIC_V1 = b"MAGENT01"
 MAGIC_V2 = b"MAGENT02"
 MAGIC_V3 = b"MAGENT03"
+MAGIC_V4 = b"MAGENT04"
 Q4_BLOCK = 32
 
 
@@ -74,7 +75,11 @@ def write_qmat(f: BinaryIO, weight: torch.Tensor, quant_mode: int) -> None:
 
 
 def _is_v6_model(cfg: ModelConfig) -> bool:
-    return bool(cfg.use_moe or cfg.use_engram or cfg.local_window > 0)
+    return bool(cfg.use_moe or cfg.use_engram or cfg.local_window > 0 or cfg.use_loop_fusion)
+
+
+def _is_v7_model(cfg: ModelConfig) -> bool:
+    return bool(cfg.use_loop_fusion)
 
 
 def _is_v3_model(cfg: ModelConfig) -> bool:
@@ -98,16 +103,17 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
     sd = ckpt["state_dict"] if "state_dict" in ckpt else ckpt["model"]
     model.load_state_dict(sd, strict=True)
 
+    is_v7 = _is_v7_model(cfg)
     is_v6 = _is_v6_model(cfg)
     is_v3 = _is_v3_model(cfg)
     ffn_type_id = 1 if cfg.ffn_type == "relu2" else 0
     if is_v6 and quant_mode != 1:
-        raise ValueError("v6-Pro MAGENT03 is strictly INT8-only (quant='i8').")
+        raise ValueError("v6-Pro / v7-Agent MAGENT03/04 is strictly INT8-only (quant='i8').")
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
         # 1. Magic + Config header
-        f.write(MAGIC_V3 if is_v6 else (MAGIC_V2 if is_v3 else MAGIC_V1))
+        f.write(MAGIC_V4 if is_v7 else (MAGIC_V3 if is_v6 else (MAGIC_V2 if is_v3 else MAGIC_V1)))
         f.write(
             struct.pack(
                 "<16Iff",
@@ -261,8 +267,14 @@ def export_model(ckpt_path: str, tok_path: str, out_path: str, quant: str = "i8"
                 write_f32_array(f, elayer.k_norm.weight)
                 write_f32_array(f, elayer.canon.conv.weight.squeeze(1).t().contiguous())
 
+        # 8. v7-Agent LoopMoE Information Flow Gates (MAGENT04)
+        if is_v7 and cfg.use_loop_fusion:
+            write_f32_array(f, model.loop_ret_gate)
+            write_f32_array(f, model.loop_in_gate)
+            write_f32_array(f, model.pc_alpha)
+
     mb = os.path.getsize(out_path) / (1024 * 1024)
-    fmt = "MAGENT03" if is_v6 else ("MAGENT02" if is_v3 else "MAGENT01")
+    fmt = "MAGENT04" if is_v7 else ("MAGENT03" if is_v6 else ("MAGENT02" if is_v3 else "MAGENT01"))
     print(f"[export] Wrote {out_path} ({fmt} {quant.upper()}) -> {mb:.3f} MB ({os.path.getsize(out_path):,} bytes)", flush=True)
     return mb
 

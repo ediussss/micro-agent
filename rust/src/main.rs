@@ -4,6 +4,7 @@
 mod fsm;
 mod model;
 mod runtime;
+mod server;
 mod simd;
 mod tokenizer;
 mod tools;
@@ -380,8 +381,9 @@ fn main() {
         "bench-speed" => cmd_bench_speed(&args[2..]),
         "worker" => cmd_worker(&args[2..]),
         "sample-worker" => cmd_sample_worker(&args[2..]),
+        "serve" => server::cmd_serve(&args[2..]),
         _ => {
-            eprintln!("Usage: microagent <chat|run|parity|bench-speed|worker|sample-worker> [--model PATH] [--workspace DIR]");
+            eprintln!("Usage: microagent <chat|run|parity|bench-speed|worker|sample-worker|serve> [--model PATH] [--workspace DIR]");
             std::process::exit(1);
         }
     }

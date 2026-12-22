@@ -512,14 +512,30 @@ class DeepSeekMoEFFN(nn.Module):
         flat_e = top_idx.reshape(-1)  # (N * K,)
         flat_w = top_w.reshape(-1, 1)  # (N * K, 1)
         flat_tok = torch.arange(N, device=flat_x.device).repeat_interleave(self.top_k)
-        for e in range(self.n_experts):
-            mask = flat_e == e
-            if not mask.any():
-                continue
-            tok_pos = flat_tok[mask]
-            xe = flat_x.index_select(0, tok_pos)
-            ye = self.experts_down[e](F.relu(self.experts_up[e](xe)).square())
-            routed_out.index_add_(0, tok_pos, ye * flat_w[mask])
+        if flat_x.is_cuda:
+            # Single GPU->CPU count sync instead of N_experts `.any()` stalls per layer!
+            order = torch.argsort(flat_e, stable=True)
+            sorted_tok = flat_tok.index_select(0, order)
+            sorted_w = flat_w.index_select(0, order)
+            counts = torch.bincount(flat_e, minlength=self.n_experts).tolist()
+            offset = 0
+            for e, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                tok_pos = sorted_tok[offset : offset + cnt]
+                xe = flat_x.index_select(0, tok_pos)
+                ye = self.experts_down[e](F.relu(self.experts_up[e](xe)).square())
+                routed_out.index_add_(0, tok_pos, ye * sorted_w[offset : offset + cnt])
+                offset += cnt
+        else:
+            for e in range(self.n_experts):
+                mask = flat_e == e
+                if not mask.any():
+                    continue
+                tok_pos = flat_tok[mask]
+                xe = flat_x.index_select(0, tok_pos)
+                ye = self.experts_down[e](F.relu(self.experts_up[e](xe)).square())
+                routed_out.index_add_(0, tok_pos, ye * flat_w[mask])
 
         return self.drop(out + routed_out.view(B, T, D))
 
@@ -734,6 +750,16 @@ class MicroAgentLM(nn.Module):
         )
 
         self.loop_step_emb = nn.Parameter(torch.zeros(config.n_loops, config.d_model))
+        if config.use_loop_fusion:
+            # arXiv:2611.34276: gated inner-loop state retention/input injection + Prelude->Coda residual
+            # Init: ret=sigmoid(1.5)~0.82, in=sigmoid(-1.5)~0.18, pc_alpha=0.10 (gentle direct gradient highway)
+            self.loop_ret_gate = nn.Parameter(torch.full((config.d_model,), 1.5))
+            self.loop_in_gate = nn.Parameter(torch.full((config.d_model,), -1.5))
+            self.pc_alpha = nn.Parameter(torch.full((config.d_model,), 0.10))
+        else:
+            self.loop_ret_gate = None
+            self.loop_in_gate = None
+            self.pc_alpha = None
 
         if config.use_value_residual:
             if config.use_norm_vr:
@@ -980,10 +1006,27 @@ class MicroAgentLM(nn.Module):
         for block in self.prelude:
             x = run_block(block, x)
 
+        h_prelude: Optional[torch.Tensor] = x if self.loop_ret_gate is not None else None
+        g_ret = (
+            torch.sigmoid(self.loop_ret_gate).view(1, 1, -1).to(x.dtype)
+            if self.loop_ret_gate is not None
+            else None
+        )
+        g_in = (
+            torch.sigmoid(self.loop_in_gate).view(1, 1, -1).to(x.dtype)
+            if self.loop_in_gate is not None
+            else None
+        )
+
         for loop_idx in range(self.config.n_loops):
+            if loop_idx > 0 and h_prelude is not None and g_ret is not None and g_in is not None:
+                x = g_ret * x + g_in * h_prelude
             x = x + self.loop_step_emb[loop_idx].view(1, 1, -1).to(x.dtype)
             for block in self.recurrent:
                 x = run_block(block, x)
+
+        if h_prelude is not None and self.pc_alpha is not None:
+            x = x + self.pc_alpha.view(1, 1, -1).to(x.dtype) * h_prelude
 
         for block in self.coda:
             x = run_block(block, x)
